@@ -14,7 +14,7 @@ from hello_ot.variants._balanced import (
 
 from .dual_atoms import DualAtomMixture, canonicalize_atom
 from .objective import compute_translated_dual_state, evaluate_primal_certificate
-from .types import _UOTIterationSnapshot
+from .types import _UOTIterationSnapshot, UOTInitialization
 
 
 def _run_ott_sinkhorn_marginals(
@@ -28,11 +28,11 @@ def _run_ott_sinkhorn_marginals(
     epsilon: float = 1e-2,
     batch_size: int = 512,
     threshold: float = 1e-3,
-    max_iterations: int = 10_000,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    max_iterations: int = 1_000_000,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    CN: 调用 OTT-JAX 求解点云上的在线分块熵正则非平衡 OT，获取近似边际分布与势函数。
-    EN: Run OTT-JAX online blockwise entropic UOT on point clouds to obtain marginals and potentials.
+    CN: 调用 OTT-JAX 求解点云上的在线分块熵正则非平衡 OT，获取近似边际分布。
+    EN: Run OTT-JAX online blockwise entropic UOT on point clouds to obtain approximate marginals.
     """
     try:
         import jax
@@ -79,8 +79,7 @@ def _run_ott_sinkhorn_marginals(
 
     source_marginal = np.asarray(jax.device_get(out.marginal(1)), dtype=np.float64)
     target_marginal = np.asarray(jax.device_get(out.marginal(0)), dtype=np.float64)
-    target_potential = np.asarray(jax.device_get(out.g), dtype=np.float64)
-    return source_marginal, target_marginal, target_potential
+    return source_marginal, target_marginal
 
 
 def _run_pot_sinkhorn_marginals(
@@ -130,7 +129,7 @@ def initialize_unbalanced_fcfw(
     rho_target: float,
     config: _AlgorithmConfig,
     *,
-    initialization: Optional[str] = "ott_sinkhorn",
+    initialization: Optional[str] | UOTInitialization = "ott_sinkhorn",
 ) -> Tuple[DualAtomMixture, Optional[_UOTIterationSnapshot], Optional[BalancedOTResult]]:
     """
     CN: 构建首个可行 HELLO dual atom，建立 DualAtomMixture 并评估初始 primal certificate。
@@ -142,10 +141,25 @@ def initialize_unbalanced_fcfw(
     log_target = np.log(target_mass)
 
     target_potential: Optional[np.ndarray] = None
-    init_mode = str(initialization).strip().lower() if initialization is not None else "none"
+    init_mode = ('external' if isinstance(initialization, UOTInitialization)
+                 else str(initialization).strip().lower() if initialization is not None else 'none')
 
-    if init_mode == "ott_sinkhorn":
-        src_marg, tgt_marg, target_potential = _run_ott_sinkhorn_marginals(
+    if init_mode == 'external':
+        src_marg = np.asarray(initialization.source_marginal, dtype=np.float64)
+        tgt_marg = np.asarray(initialization.target_marginal, dtype=np.float64)
+        target_potential = initialization.target_potential
+        if (src_marg.shape != source_mass.shape or tgt_marg.shape != target_mass.shape
+                or not np.isfinite(src_marg).all() or not np.isfinite(tgt_marg).all()
+                or np.any(src_marg <= 0) or np.any(tgt_marg <= 0)
+                or not np.isclose(src_marg.sum(), tgt_marg.sum(), rtol=1e-5, atol=0)):
+            raise ValueError('Initialization requires finite positive equal-mass marginals matching the inputs')
+        if target_potential is not None:
+            target_potential = np.asarray(target_potential, dtype=np.float64)
+            if target_potential.shape != target_mass.shape or not np.isfinite(target_potential).all():
+                raise ValueError('Initialization target potential must be finite and match target mass')
+        src_norm, tgt_norm = src_marg/src_marg.sum(), tgt_marg/tgt_marg.sum()
+    elif init_mode == "ott_sinkhorn":
+        src_marg, tgt_marg = _run_ott_sinkhorn_marginals(
             source_points,
             target_points,
             source_mass,
@@ -193,6 +207,7 @@ def initialize_unbalanced_fcfw(
         config=config,
         inherited_dual=inherited_dual,
         preparation="source_from_target" if inherited_dual is not None else "preserve",
+        dot_scale=2.,
     )
 
     atom_src, atom_tgt = canonicalize_atom(
@@ -223,12 +238,14 @@ def initialize_unbalanced_fcfw(
         target_offset,
         rho_source,
         rho_target,
+        dot_scale=2.,
     )
     snapshot0 = _UOTIterationSnapshot.from_state_and_certificate(
         iteration=0,
         state=state0,
         certificate=cert0,
     )
+    subproblem.diagnostics['uot_initial_marginals'] = (src_norm.copy(), tgt_norm.copy())
     return mixture, snapshot0, subproblem
 
 

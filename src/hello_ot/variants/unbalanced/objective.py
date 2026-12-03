@@ -57,11 +57,11 @@ def compute_translated_dual_state(
     if not np.isfinite(transported_mass) or transported_mass <= 0.0:
         raise FloatingPointError("KL-UOT transported mass is non-positive or non-finite.")
 
+    # CN: 在总质量接近原质量时避免大数相减；该表达式与原对偶目标代数等价。
+    # EN: Avoid cancellation near the reference masses; this is algebraically the same dual objective.
     dual_objective = float(
-        rho_a * source_total
-        + rho_b * target_total
-        - rho_sum * transported_mass
-    )
+        -rho_a * source_total * np.expm1(log_common_mass - np.log(source_total))
+        -rho_b * target_total * np.expm1(log_common_mass - np.log(target_total)))
     return {
         "source_potential": f,
         "target_potential": g,
@@ -108,8 +108,8 @@ def sparse_linear_cost(
         end = min(int(values.size), start + chunk_size)
         pair_inner = np.einsum(
             "ij,ij->i",
-            source_factors[rows[start:end]],
-            target_factors[cols[start:end]],
+            np.asarray(source_factors[rows[start:end]], dtype=np.float64),
+            np.asarray(target_factors[cols[start:end]], dtype=np.float64),
             optimize=True,
         )
         interaction += float(np.dot(values[start:end], pair_inner))

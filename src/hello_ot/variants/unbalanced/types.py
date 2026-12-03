@@ -9,6 +9,18 @@ from hello_ot.types import SparseOTSolution
 from hello_ot.variants._records import RecordMapping
 
 
+@dataclass(frozen=True)
+class UOTInitialization:
+    """
+    CN: 外部 Sinkhorn 的等质量边际及可选目标势；进入 FCFW 前仍需 HELLO 求解和认证。
+    EN: Equal-mass Sinkhorn marginals and an optional target potential, still solved and certified by HELLO before FCFW.
+    """
+
+    source_marginal: np.ndarray
+    target_marginal: np.ndarray
+    target_potential: np.ndarray | None = None
+
+
 @dataclass(frozen=True, eq=False)
 class UOTIterationRecord(RecordMapping):
     """
@@ -112,4 +124,4 @@ class UnbalancedResult:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
-__all__ = ["UOTConvergenceBounds", "UOTIterationRecord", "UnbalancedResult"]
+__all__ = ["UOTInitialization", "UOTConvergenceBounds", "UOTIterationRecord", "UnbalancedResult"]

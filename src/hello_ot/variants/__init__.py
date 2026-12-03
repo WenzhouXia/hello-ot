@@ -5,7 +5,7 @@ EN: HELLO variant solvers (semi-discrete OT, unbalanced OT, Gromov-Wasserstein).
 
 from .gromov import GromovIterationRecord, GromovResult, solve_gromov
 from .semidiscrete import SemiDiscreteIterationRecord, SemiDiscreteResult, solve_semidiscrete
-from .unbalanced import UOTConvergenceBounds, UOTIterationRecord, UnbalancedResult, solve_unbalanced
+from .unbalanced import UOTConvergenceBounds, UOTInitialization, UOTIterationRecord, UnbalancedResult, solve_unbalanced
 
 __all__ = [
     "GromovResult",
@@ -13,6 +13,7 @@ __all__ = [
     "SemiDiscreteIterationRecord",
     "SemiDiscreteResult",
     "UOTConvergenceBounds",
+    "UOTInitialization",
     "UOTIterationRecord",
     "UnbalancedResult",
     "solve_gromov",

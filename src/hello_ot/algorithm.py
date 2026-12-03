@@ -1122,9 +1122,7 @@ def _solve_hello_stage(
                 tracer=tracer,
                 trace_prefix="hello.final_dual_feasibility_correction",
                 dot_scale=float(cost_context.dot_scale),
-                compute_precision=level_cost_precision(
-                    config.cost_precision, level_index=0
-                ),
+                compute_precision='fp64',
             )
         )
         root_result["warm_start_state"] = corrected_state

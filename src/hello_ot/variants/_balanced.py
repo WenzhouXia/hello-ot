@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional
 
@@ -15,6 +16,8 @@ from hello_ot.initialization.dual_assignment import (
     build_warm_start_from_dual,
 )
 from hello_ot.refinement.loop import _refine_lowrank_from_warm_start
+from hello_ot.initialization.state import _ensure_lowrank_final_dual_feasible
+from hello_ot._internal.instrumentation.memory_accounting import use_solve_memory_tracker
 from hello_ot.state import WarmStartState
 from hello_ot.types import DualPotentials, DualPreparation, PreparedDual, Result
 
@@ -53,6 +56,7 @@ def algorithm_config(
     max_iterations: int = 100,
     random_seed: int = 42,
     assignment_topk: int | None = None,
+    allow_cost_perturbation: bool = False,
 ) -> _AlgorithmConfig:
     """
     CN: 将 variants 的内部平衡 OT 设置降低为正式 HELLO 配置。
@@ -71,7 +75,8 @@ def algorithm_config(
     )
     if assignment_topk is not None:
         config = replace(config, assignment_topk=int(assignment_topk))
-    return replace(config, cost_perturbation="off", verbose="off")
+    perturbation = config.cost_perturbation if allow_cost_perturbation else "off"
+    return replace(config, cost_perturbation=perturbation, verbose="off")
 
 
 def _diagnostics(result: Result) -> Dict[str, Any]:
@@ -142,7 +147,7 @@ def _dual_assignment_problem(
     )
 
 
-def _solve_from_dual(
+def _solve_from_dual_unprofiled(
     problem: _PreparedOTProblem,
     dual: DualPotentials | PreparedDual,
     config: _AlgorithmConfig,
@@ -162,6 +167,9 @@ def _solve_from_dual(
 
     require_native_runtime_compatibility()
     _require_cuda_runtime()
+    import torch
+    torch.cuda.synchronize()
+    started = time.perf_counter()
     proposal = problem if support_proposal_problem is None else support_proposal_problem
     if proposal.shape != problem.shape:
         raise ValueError("support-proposal and target problems must have the same shape")
@@ -180,7 +188,6 @@ def _solve_from_dual(
     runtime_config.cost_precision = level_cost_precision(
         config.cost_precision, level_index=0
     )
-    started = time.perf_counter()
     raw = _refine_lowrank_from_warm_start(
         source_F=runtime.source_points,
         target_G=runtime.target_points,
@@ -198,9 +205,19 @@ def _solve_from_dual(
         dual_feasibility_norm=finest_stopping_norm(config.stopping_norm),
         dot_scale=float(runtime.dot_scale),
     )
-    wall_time = float(time.perf_counter() - started)
     if not isinstance(raw, dict):
         raise RuntimeError("HELLO dual-initialized refinement did not return a structured result")
+    if config.ensure_final_dual_feasible:
+        state, diagnostics = _ensure_lowrank_final_dual_feasible(
+            raw['warm_start_state'], source_F=runtime.source_points,
+            target_G=runtime.target_points, source_cost_vec=runtime.source_offset,
+            target_cost_vec=runtime.target_offset, source_mass=problem.source_mass,
+            target_mass=problem.target_mass, dot_scale=float(runtime.dot_scale),
+            compute_precision='fp64')
+        raw['warm_start_state'] = state
+        raw.update(diagnostics)
+    torch.cuda.synchronize()
+    wall_time = float(time.perf_counter() - started)
     return Result(
         objective=float(raw.get("distance", float("nan"))),
         solution=_solution(raw, shape=problem.shape),
@@ -210,10 +227,31 @@ def _solve_from_dual(
             "cost_type": str(problem.reported_cost_type),
             "backend": str(config.backend),
             "dual_preparation": str(preparation),
+            "cost_perturbation": {"policy": "off", "activated": False},
             "support_proposal_cost": "target" if support_proposal_problem is None else "related",
             "initialization_profile": initialization_profile,
         },
     )
+
+
+def _solve_from_dual(problem, dual, config, *, preparation, support_proposal_problem):
+    """
+    CN: 继承势求解与冷启动保持相同的完整 native LP 显存统计。
+    EN: Profile inherited-dual solves with the same complete native LP accounting as cold solves.
+    """
+    import torch
+    context = (use_solve_memory_tracker(torch.device('cuda', torch.cuda.current_device()))
+               if config.profile_memory and config.backend == 'native' else nullcontext(None))
+    with context as tracker:
+        if tracker is not None:
+            tracker.start()
+        result = _solve_from_dual_unprofiled(problem, dual, config, preparation=preparation,
+                                             support_proposal_problem=support_proposal_problem)
+        if tracker is None:
+            return result
+        torch.cuda.synchronize()
+        summary = tracker.finish()
+    return replace(result, peak_gpu_memory_mib=float(summary['peak_gpu_memory_mib']))
 
 
 def solve_bilinear_subproblem(

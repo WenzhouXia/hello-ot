@@ -76,8 +76,8 @@ def test_uot_lbfgsb_correction_matches_legacy_objective(monkeypatch, seed) -> No
 @pytest.mark.parametrize("invalid", [float("nan"), 0.0])
 def test_uot_correction_rejects_invalid_optimizer_output(monkeypatch, invalid) -> None:
     """
-    CN: 即使优化器报告成功，非法权重也必须回退到可行的线段初值。
-    EN: Even a reported optimizer success must fall back to feasible segment weights when its output is invalid.
+    CN: 即使优化器报告成功，非法权重也必须明确报错。
+    EN: Even a reported optimizer success must raise for invalid weights.
     """
     from scipy.optimize import OptimizeResult
     captured = []
@@ -89,9 +89,9 @@ def test_uot_correction_rejects_invalid_optimizer_output(monkeypatch, invalid) -
     monkeypatch.setattr(correction, "minimize", invalid_minimize)
     rng = np.random.default_rng(4)
     mixture = DualAtomMixture(rng.normal(size=(5, 3)), rng.normal(size=(6, 3)), np.array([.5, .5, 0.]))
-    correction.fully_correct_atom_weights(mixture, np.log(np.full(5, .2)), np.log(np.full(6, 1 / 6)),
-                                         1., 1., 1., 1.)
-    np.testing.assert_allclose(mixture.weights, captured[0], rtol=0., atol=1e-14)
+    with pytest.raises(RuntimeError, match='invalid or worsening'):
+        correction.fully_correct_atom_weights(mixture, np.log(np.full(5, .2)), np.log(np.full(6, 1 / 6)),
+                                             1., 1., 1., 1.)
 
 
 def test_variants_public_surface() -> None:
@@ -159,6 +159,20 @@ def test_solve_semidiscrete_basic() -> None:
     assert all(isinstance(record, SemiDiscreteIterationRecord) for record in res.records)
     assert progress[0]["record"] is res.records[0]
     assert np.isclose(float(np.mean(res.target_dual)), 0.0, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="HELLO is CUDA-only")
+@pytest.mark.parametrize('coordinate', [1.1, 4096.1])
+def test_solve_unbalanced_default_precision_identical_points(coordinate) -> None:
+    """
+    CN: 默认内层 FP32 下，最终 FP64 认证仍须尊重相同点的零代价。
+    EN: With default FP32 inner costs, final FP64 certification must respect zero cost for identical points.
+    """
+    points = np.full((4, 1), coordinate, dtype=np.float32)
+    result = hello_ot.solve_unbalanced(points, points, initialization=None, max_iterations=2)
+    assert result.converged
+    assert abs(result.objective) < 1e-10
+    assert result.best_bounds.dual_objective <= result.objective + 1e-10
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HELLO is CUDA-only")

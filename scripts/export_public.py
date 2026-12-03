@@ -34,6 +34,7 @@ IGNORE = shutil.ignore_patterns("*.so", "*.pyc", "__pycache__", "*.egg-info")
 EXTRA_FILES = (
     ".github/workflows/ci.yml",
     "docs/algorithm.md",
+    "docs/uot_protocol.md",
     "docs/generic_scan.md",
     "docs/release_checklist.md",
     "scripts/validate_gpu_release.py",
@@ -43,6 +44,8 @@ EXTRA_FILES = (
     "tests/hello_gpu_resident_test.py",
     "tests/hello_algorithm_structure_test.py",
     "tests/hello_ot_variants_test.py",
+    "tests/hello_uot_protocol_test.py",
+    "tests/hello_unbalanced_snapshot_test.py",
     "tests/variants_numerical_equivalence_test.py",
     "tests/fixtures/variants_baseline_32k.npz",
     "examples/quickstart.py",

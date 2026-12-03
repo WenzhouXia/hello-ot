@@ -17,6 +17,7 @@ def test_public_surface_is_small_and_flat() -> None:
         "SemiDiscreteResult",
         "SolverOptions",
         "UOTConvergenceBounds",
+        "UOTInitialization",
         "UnbalancedResult",
         "prewarm",
         "solve",

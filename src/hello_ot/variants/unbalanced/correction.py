@@ -48,7 +48,7 @@ def _minimize_atom_weights(objective, initial_weights, *, max_iter, ftol):
     result = minimize(
         lambda z: _normalized_weight_objective(z, objective), initial_weights,
         method="L-BFGS-B", jac=True, bounds=[(0.0, 1.0)] * len(initial_weights),
-        options={"maxiter": int(max_iter), "ftol": float(ftol), "gtol": float(ftol)},
+        options={"maxiter": int(max_iter), "ftol": float(ftol), "gtol": float(ftol), "maxls": 100},
     )
     total = float(np.sum(result.x))
     if np.isfinite(result.x).all() and total > 0.0:
@@ -247,14 +247,18 @@ def fully_correct_atom_weights(
     )
     wall_time = float(time.perf_counter() - t0)
 
-    # CN: 仅接受有限、可行且不恶化的权重；异常退出时保留线段搜索初值。
-    # EN: Accept only finite, feasible, nonworsening weights; otherwise retain the segment-search initialization.
+    # CN: 仅接受正常退出、有限、可行且不恶化的权重；失败显式报错。
+    # EN: Require successful, finite, feasible, nonworsening weights and fail explicitly otherwise.
     candidate = np.asarray(opt_result.x, dtype=np.float64)
     valid = (np.isfinite(candidate).all() and np.all(candidate >= 0.0)
              and np.isclose(candidate.sum(), 1.0, rtol=0.0, atol=1e-10))
     f_init = objective_and_gradient(initial_weights)[0]
     f_curr = objective_and_gradient(candidate)[0] if valid else float("inf")
-    mixture.weights = candidate if np.isfinite(f_curr) and f_curr <= f_init else initial_weights
+    if not bool(opt_result.success):
+        raise RuntimeError(f'L-BFGS-B coefficient solve failed: {opt_result.message}')
+    if not valid or not np.isfinite(f_curr) or f_curr > f_init + 1e-12*max(1., abs(f_init)):
+        raise RuntimeError('L-BFGS-B returned invalid or worsening simplex weights')
+    mixture.weights = candidate
 
     mixture.normalize_weights()
     return {
