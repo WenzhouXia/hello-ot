@@ -102,7 +102,9 @@ After `auto` activates at a hierarchy level, the first perturbed-cost LP certifi
 Cost-stage names have one contract in both execution paths: `off` and `auto` without activation return `original`; `on` returns `perturbed`, `original_final`; activated `auto` returns `original`, `perturbed`, `original_final`.
 
 `hier_uot` implements the same activation, global-noise and safety-restart contract
-for KL marginal penalties, with default `off` to preserve existing UOT solves.
+with default `auto`. Single-GPU KL and squared-L2 marginal penalties support
+perturbation with all four ground costs. The rank-2 perturbation applies to
+squared-Euclidean ground cost, and the index-hash perturbation applies to norm costs.
 The auxiliary stage keeps rho and reference masses fixed; final acceptance uses
 the original-cost full-space KKT conditions. Its `Result.levels` records all cost
 stages, identified by each level's `cost_stage` diagnostic. Auxiliary work and
@@ -111,3 +113,15 @@ General-cost UOT diagnostics sum `finest_outer_iterations` over all cost stages;
 `original_final_outer_iterations` separately counts the last original-cost stage.
 
 For norm costs, index hash uses a shared FP32 approximate-remainder rule in NumPy, Torch, and native CUDA, with fixed operation order and FP64 amplitude multiplication. It is not an exact integer-modulo hash; boundary values may slightly exceed one and are not clipped.
+
+In `hier_gw`, cost perturbation defaults to `off`. When enabled, it adds a fixed
+rank-two linear term to the GW objective. The amplitude is relative to the mean original
+gradient at the full-size independent coupling. The same factors are averaged
+by cluster mass across levels. Activation retains the triggering restricted
+flow, both potentials and its cross covariance, and rebuilds the optional
+support with perturbed-cost dual assignment. The same-level jump probe uses
+the existing canonical full dual feasibility from pricing. After auxiliary convergence, the original final
+stage inherits dual potentials and the cross covariance, uses perturbed-cost
+dual assignment for candidate edges, and rebuilds the NW primal flow. Its
+restricted solves, pricing and final KKT use the original GW objective.
+`assignment_perturbation` denotes the separate initialization-only ablation.

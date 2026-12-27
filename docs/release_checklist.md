@@ -10,9 +10,9 @@ Rebuild all three wheels and source archives from one exported snapshot.
 In the internal source checkout, the publication commands are:
 
 ```bash
-bash export_hello_ot.sh export
-bash export_hello_ot.sh build
-bash export_hello_ot.sh push "release: HELLO-OT v0.3.0"
+bash release/hello/release.sh export
+bash release/hello/release.sh build
+bash release/hello/release.sh push "release: HELLO-OT v0.3.0"
 ```
 
 The version is read from the core `pyproject.toml`. Default artifacts are stored
@@ -55,7 +55,9 @@ Native builds retain the existing supported Torch/CUDA/ABI stack. Do not
 silently compile or fall back at solve time. The installers use existing
 environments, with local `--wheel` overrides for pre-publication validation.
 
-GitHub Actions runs portable API, perturbation, explicit algorithm structure,
+In the public repository, GitHub Actions skips changes confined to Markdown,
+documentation figures and the regenerated file manifest.
+For other changes it runs portable API, perturbation, explicit algorithm structure,
 variant interface, public experiment and export tests on Python 3.12 with PyTorch 2.7.1.
 GPU-only tests are skipped there. Build a portable wheel from the sdist to check
 that the source archive has all required package/build files.

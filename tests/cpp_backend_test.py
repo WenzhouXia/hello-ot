@@ -20,6 +20,7 @@ def cpp_available():
 def test_cpp_missing_extension_has_install_instructions(monkeypatch):
     from hello_ot import _cpp_backend
 
+    monkeypatch.delenv("HELLO_OT_SOURCE_BUILD", raising=False)
     original = importlib.import_module
 
     def blocked(name, *args, **kwargs):

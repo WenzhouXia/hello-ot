@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
+import time
 import json
 import os
 from pathlib import Path
@@ -64,6 +66,26 @@ def wheel_cuda_paths(directory):
     return includes, flags
 
 
+def _build_environment():
+    """
+    CN: 指纹只去除重复的非空搜索目录，保留优先级、空项和原始编译选项。
+    EN: Deduplicate nonempty search directories only, preserving priority, empty entries and flags.
+    """
+    environment = {key: os.environ.get(key) for key in (
+        "CC", "CXX", "CUDAHOSTCXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
+    )}
+    for key in ("CPATH", "LIBRARY_PATH", "CPLUS_INCLUDE_PATH"):
+        value = os.environ.get(key)
+        if value is not None:
+            paths = []
+            for path in value.split(os.pathsep):
+                if not path or path not in paths:
+                    paths.append(path)
+            value = os.pathsep.join(paths)
+        environment[key] = value
+    return environment
+
+
 def load_source_extension(name, sources, **options):
     """
     CN: 新进程按源码、头文件及工具链指纹增量构建；进程内固定已加载版本。
@@ -85,15 +107,20 @@ def load_source_extension(name, sources, **options):
     for header in root.rglob("*"):
         if header.suffix in {".h", ".hpp", ".cuh", ".inc"} and ".build" not in header.parts:
             files.add(header)
+    normalized = dict(options)
+    if "extra_include_paths" in normalized:
+        normalized["extra_include_paths"] = [
+            {"local": str(path.relative_to(root))} if path.is_relative_to(root) else str(path)
+            for path in map(lambda item: Path(item).resolve(), options["extra_include_paths"])
+        ]
     manifest = {
-        "sources": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(files)},
+        "units": [str(Path(path).relative_to(root)) for path in sources],
+        "sources": {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(files)},
         "python": sys.version, "prefix": sys.prefix, "torch": torch.__version__,
         "cuda": torch.version.cuda, "abi": torch._C._GLIBCXX_USE_CXX11_ABI,
-        "compiler": _tool_version(os.environ.get("CXX", "c++")), "options": options,
+        "compiler": _tool_version(os.environ.get("CXX", "c++")), "options": normalized,
         "helper": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "build_environment": {key: os.environ.get(key) for key in (
-            "CC", "CXX", "CUDAHOSTCXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
-        )},
+        "build_environment": _build_environment(),
     }
     if cuda:
         if not CUDA_HOME:
@@ -112,7 +139,30 @@ def load_source_extension(name, sources, **options):
     directory = cache / name / fingerprint
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".build.flock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        started = time.monotonic()
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(f"[build WAIT] {name} {time.monotonic()-started:.3f}s", flush=True)
+            started = time.monotonic()
+        marker = directory / "ready.sha256"
+        binary = directory / f"{name}.so"
+        if marker.is_file() and binary.is_file():
+            if marker.read_text() == hashlib.sha256(binary.read_bytes()).hexdigest():
+                try:
+                    spec = importlib.util.spec_from_file_location(name, binary)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                except (ImportError, OSError) as error:
+                    print(f"[build INVALID] {name}: {error}", flush=True)
+                else:
+                    print(f"[build HIT] {name} {fingerprint} {time.monotonic()-started:.3f}s", flush=True)
+                    _LOADED[name] = module
+                    return module
+        marker.unlink(missing_ok=True)
+        binary.unlink(missing_ok=True)
+        print(f"[build MISS] {name} {fingerprint}", flush=True)
         if cuda:
             includes, flags = wheel_cuda_paths(directory)
             options["extra_include_paths"] = [*options.get("extra_include_paths", []), *includes]
@@ -122,8 +172,12 @@ def load_source_extension(name, sources, **options):
         # EN: The outer process lock excludes active builds, allowing removal of stale Torch locks.
         (directory / "lock").unlink(missing_ok=True)
         (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        print(f"[source-build] {name}: {directory}", flush=True)
         module = load(name=name, sources=sources, build_directory=str(directory), **options)
+        if Path(module.__file__) == binary:
+            temporary = marker.with_suffix(".tmp")
+            temporary.write_text(hashlib.sha256(binary.read_bytes()).hexdigest())
+            temporary.replace(marker)
+        print(f"[build DONE] {name} {time.monotonic()-started:.3f}s", flush=True)
     _LOADED[name] = module
     return module
 

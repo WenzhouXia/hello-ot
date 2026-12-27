@@ -392,6 +392,7 @@ def scan_deferred_assignment_candidates(
     assignment_topk: int,
     tracer: Optional[_ChromeTraceCollector],
     trace_args: Dict[str, Any],
+    scan_gpu_ids: tuple[int, ...] = (),
 ) -> Tuple[
     DualAssignmentState,
     Dict[str, Any],
@@ -417,6 +418,7 @@ def scan_deferred_assignment_candidates(
         trace_args=trace_args,
         dot_scale=float(cost_context.dot_scale),
         compute_precision=cost_context.compute_precision,
+        scan_gpu_ids=scan_gpu_ids,
     )
 
 

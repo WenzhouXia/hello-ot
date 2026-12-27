@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Optional
+import os
 
 try:
     import torch
@@ -40,7 +41,12 @@ class DriverMemoryTracker:
         except Exception:
             self.enabled = False
             return None
-        used = max(0, int(total_mem) - int(free_mem))
+        # CN: 调度器提供静态占卡进程的 NVML 实际占用，排除其数组和上下文。
+        # EN: Exclude the static holder's arrays and context using its scheduler-measured NVML residency.
+        held = int(os.environ.get('UOT_GPU_RESERVATION_BYTES', '0'))
+        if held < 0:
+            raise ValueError('GPU reservation residency must be nonnegative')
+        used = max(0, int(total_mem) - int(free_mem) - held)
         self._last_used_bytes = int(used)
         if self._peak_used_bytes is None:
             self._peak_used_bytes = int(used)

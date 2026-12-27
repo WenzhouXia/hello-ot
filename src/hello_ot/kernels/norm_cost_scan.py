@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Literal, Optional, Tuple
 import numpy as np
 import torch
@@ -60,6 +61,7 @@ def _fused_metric_kmin(
     compute_precision: str = "fp32",
     cost_statistics: Optional[Dict[str, Any]] = None,
     prefer_database: bool = True,
+    resident_side: Optional[Literal["source", "target"]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     CN: 用 fused kernel 计算每行 (cost+perturb-dual) 的 K 个最小值。
@@ -82,8 +84,8 @@ def _fused_metric_kmin(
         raise RuntimeError("custom norm-cost scan requires CUDA")
     query_np = np.asarray(query_points, dtype=np.float32, order="C")
     database_np = np.asarray(database_points, dtype=np.float32, order="C")
-    known_dual_np = (
-        known_dual.detach().to(device="cpu", dtype=torch.float64).numpy()
+    known_dual_values = (
+        known_dual.detach()
         if torch.is_tensor(known_dual)
         else np.asarray(known_dual, dtype=np.float64)
     )
@@ -97,8 +99,10 @@ def _fused_metric_kmin(
         available_bytes=int(available_bytes),
         driver_free_bytes=int(driver_free_bytes),
         reclaimable_cache_bytes=int(reclaimable_cache_bytes),
-        preferred_resident_side="target" if prefer_database else None,
+        preferred_resident_side=resident_side or ("target" if prefer_database else None),
     )
+    if resident_side is not None and memory_plan.resident_side != resident_side:
+        raise RuntimeError(f"norm-cost assignment shard cannot keep {resident_side} resident")
     streamed_count = (
         int(query_np.shape[0])
         if memory_plan.streamed_side == "source"
@@ -157,7 +161,7 @@ def _fused_metric_kmin(
 
     if memory_plan.resident_side == "target":
         database_t = torch.as_tensor(database_np, dtype=torch.float32, device=device).contiguous()
-        dual_t = torch.as_tensor(known_dual_np, dtype=torch.float64, device=device).contiguous().view(-1)
+        dual_t = torch.as_tensor(known_dual_values, dtype=torch.float64, device=device).contiguous().view(-1)
         values_parts = []
         indices_parts = []
         for q_start in range(0, int(query_np.shape[0]), chunk_rows):
@@ -181,7 +185,7 @@ def _fused_metric_kmin(
     for d_start in range(0, int(database_np.shape[0]), chunk_rows):
         d_stop = min(int(database_np.shape[0]), d_start + chunk_rows)
         database_t = torch.as_tensor(database_np[d_start:d_stop], dtype=torch.float32, device=device).contiguous()
-        dual_t = torch.as_tensor(known_dual_np[d_start:d_stop], dtype=torch.float64, device=device).contiguous()
+        dual_t = torch.as_tensor(known_dual_values[d_start:d_stop], dtype=torch.float64, device=device).contiguous()
         d_index = None if database_global_index is None else np.asarray(database_global_index)[d_start:d_stop]
         values_t, indices_t = run_chunk(query_t, database_t, dual_t, query_global_index, d_index)
         candidate_values = torch.cat([best_values, values_t[:, :k_int]], dim=1)
@@ -205,6 +209,7 @@ def detect_metric_violations_and_check_feasibility(
     source_global_index: Optional[np.ndarray] = None,
     target_global_index: Optional[np.ndarray] = None,
     compute_precision: str = "fp32",
+    resident_side: Optional[Literal["source", "target"]] = None,
 ) -> DualViolationScanResult:
     """
     CN: 以 resident-streamed custom traversal 完成双向违例检测与完整 certificate。
@@ -217,13 +222,13 @@ def detect_metric_violations_and_check_feasibility(
     kernel_k = custom_topk_bucket(requested_k, score_family="norm_cost")
     source_np = np.asarray(source_points, dtype=np.float32, order="C")
     target_np = np.asarray(target_points, dtype=np.float32, order="C")
-    source_dual_np = (
-        source_dual.detach().to(device="cpu", dtype=torch.float64).numpy()
+    source_dual_values = (
+        source_dual.detach()
         if torch.is_tensor(source_dual)
         else np.asarray(source_dual, dtype=np.float64)
     )
-    target_dual_np = (
-        target_dual.detach().to(device="cpu", dtype=torch.float64).numpy()
+    target_dual_values = (
+        target_dual.detach()
         if torch.is_tensor(target_dual)
         else np.asarray(target_dual, dtype=np.float64)
     )
@@ -237,7 +242,10 @@ def detect_metric_violations_and_check_feasibility(
         available_bytes=int(available_bytes),
         driver_free_bytes=int(driver_free_bytes),
         reclaimable_cache_bytes=int(reclaimable_cache_bytes),
+        preferred_resident_side=resident_side,
     )
+    if resident_side is not None and memory_plan.resident_side != resident_side:
+        raise RuntimeError(f"norm-cost pricing shard cannot keep {resident_side} resident")
     ext = _require_norm_cost_scan_ext()
     _require_compute_precision_capability(ext, compute_precision_id)
     if not hasattr(ext, "fused_gcost_bidir_certificate"):
@@ -247,17 +255,17 @@ def detect_metric_violations_and_check_feasibility(
         )
 
     if memory_plan.resident_side == "target":
-        resident_points_np, resident_dual_np = target_np, target_dual_np
-        stream_points_np, stream_dual_np = source_np, source_dual_np
+        resident_points_np, resident_dual = target_np, target_dual_values
+        stream_points_np, stream_dual = source_np, source_dual_values
         resident_index, stream_index = target_global_index, source_global_index
         row_is_source = True
     else:
-        resident_points_np, resident_dual_np = source_np, source_dual_np
-        stream_points_np, stream_dual_np = target_np, target_dual_np
+        resident_points_np, resident_dual = source_np, source_dual_values
+        stream_points_np, stream_dual = target_np, target_dual_values
         resident_index, stream_index = source_global_index, target_global_index
         row_is_source = False
     resident_points_t = torch.as_tensor(resident_points_np, dtype=torch.float32, device=device).contiguous()
-    resident_dual_t = torch.as_tensor(resident_dual_np, dtype=torch.float64, device=device).contiguous()
+    resident_dual_t = torch.as_tensor(resident_dual, dtype=torch.float64, device=device).contiguous()
     n_resident = int(resident_points_np.shape[0])
     n_stream = int(stream_points_np.shape[0])
     # CN: norm-cost CUDA partials 与最终状态都使用 FP64 value 和 int64 index。
@@ -294,7 +302,7 @@ def detect_metric_violations_and_check_feasibility(
     for start in range(0, n_stream, stream_chunk):
         stop = min(n_stream, start + stream_chunk)
         query_t = torch.as_tensor(stream_points_np[start:stop], dtype=torch.float32, device=device).contiguous()
-        query_dual_t = torch.as_tensor(stream_dual_np[start:stop], dtype=torch.float64, device=device).contiguous()
+        query_dual_t = torch.as_tensor(stream_dual[start:stop], dtype=torch.float64, device=device).contiguous()
         query_index = None if stream_index is None else np.asarray(stream_index)[start:stop]
         sigma, seed, mode, q_idx_t, d_idx_t, coeffs = _fused_perturb_arguments(
             perturbation=perturbation,
@@ -370,6 +378,91 @@ def detect_metric_violations_and_check_feasibility(
             "pairwise_passes": 1,
             "scan_traversal": "fused_one_pass_custom",
         },
+    )
+
+
+def sharded_metric_violations_and_check_feasibility(
+    *, source_points, target_points, source_dual, target_dual, cost_type, topk,
+    gpu_ids, perturbation=None, source_global_index=None, target_global_index=None,
+    compute_precision="fp32",
+) -> DualViolationScanResult:
+    """
+    CN: 分片常驻侧，合并流式侧的全局 top-k，并对互不重叠的点对汇总证书。
+    EN: Shard the resident side, merge top-k for streamed points, and reduce certificates over disjoint pairs.
+    """
+    m, n, count = len(source_points), len(target_points), len(gpu_ids)
+    devices = tuple(torch.device("cuda", index) for index in gpu_ids)
+    candidates = {"source": m, "target": n}
+    available = min(reusable_cuda_memory_bytes(gpu)[0] for gpu in devices)
+    plan = plan_resident_side(source_count=(m + count - 1) // count, target_count=(n + count - 1) // count,
+                              feature_dim=source_points.shape[1],
+                              topk_bucket=custom_topk_bucket(topk, score_family="norm_cost"),
+                              available_bytes=available)
+    side = plan.resident_side
+    size = candidates[side]
+    if size < count:
+        side = plan.streamed_side
+        size = candidates[side]
+    spans = [slice(size * rank // count, size * (rank + 1) // count) for rank in range(count)]
+    whole = slice(None)
+
+    def scan_shard(task):
+        gpu, span = task
+        source, target = (span, whole) if side == "source" else (whole, span)
+        with torch.cuda.device(gpu):
+            result = detect_metric_violations_and_check_feasibility(
+                source_points=source_points[source], target_points=target_points[target],
+                source_dual=source_dual[source], target_dual=target_dual[target], cost_type=cost_type,
+                topk=topk, perturbation=perturbation, compute_precision=compute_precision,
+                source_global_index=None if source_global_index is None else source_global_index[source],
+                target_global_index=None if target_global_index is None else target_global_index[target],
+                resident_side=side,
+            )
+            torch.cuda.synchronize(gpu)
+            return result
+
+    with ThreadPoolExecutor(count) as pool:
+        shards = list(pool.map(scan_shard, zip(devices, spans, strict=True)))
+    primary = devices[0]
+
+    def gather(query_side):
+        values = [getattr(shard, f"{query_side}_values") for shard in shards]
+        indices = [getattr(shard, f"{query_side}_indices") for shard in shards]
+        if query_side == side:
+            result_values = values[0].new_empty((size, topk))
+            result_indices = indices[0].new_empty((size, topk))
+            for span, value, index in zip(spans, values, indices, strict=True):
+                result_values[span].copy_(value)
+                result_indices[span].copy_(index)
+            return result_values, result_indices
+        result_values = torch.empty_like(values[0])
+        result_indices = torch.empty_like(indices[0])
+        for start in range(0, len(values[0]), 65536):
+            part = slice(start, start + 65536)
+            scores = torch.cat([value[part].to(primary) for value in values], dim=1)
+            neighbors = torch.cat([index[part].to(primary) + span.start
+                                   for index, span in zip(indices, spans, strict=True)], dim=1)
+            selected, order = torch.topk(scores, topk, dim=1)
+            result_values[part] = selected
+            result_indices[part] = neighbors.gather(1, order).masked_fill_(selected == -torch.inf, -1)
+        return result_values, result_indices
+
+    def reduce(name, operation):
+        return operation(torch.stack([getattr(shard.certificate, name).to(primary) for shard in shards]))
+
+    source_values, source_indices = gather("source")
+    target_values, target_indices = gather("target")
+    return DualViolationScanResult(
+        source_values=source_values, source_indices=source_indices,
+        target_values=target_values, target_indices=target_indices,
+        certificate=DualFeasibilityCertificate(
+            l2_numerator_sq=reduce("l2_numerator_sq", torch.sum),
+            l2_denominator_sq=reduce("l2_denominator_sq", torch.sum),
+            max_positive_violation=reduce("max_positive_violation", torch.amax),
+            cost_linf=reduce("cost_linf", torch.amax),
+            positive_count=reduce("positive_count", torch.sum),
+        ),
+        diagnostics={**shards[0].diagnostics, "scan_gpu_ids": gpu_ids, "scan_backend": "sharded_custom"},
     )
 
 

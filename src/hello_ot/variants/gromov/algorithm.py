@@ -34,12 +34,14 @@ def solve_gromov(
     *,
     max_iterations: int = 50,
     tolerance: float = 1e-4,
+    warm_start_relative_reduction_threshold: Optional[float] = 1e-2,
     options: Optional[SolverOptions] = None,
     progress_callback: Optional[ProgressCallback] = None,
+    stop_callback: Optional[Callable[[Any, int], bool]] = None,
 ) -> GromovResult:
     """
-    CN: 求解基于低秩张量分解与 full-step 外层更新的平方欧氏 Gromov-Wasserstein (GW)。
-    EN: Solve squared-Euclidean Gromov-Wasserstein (GW) via low-rank factorization and full-step updates.
+    CN: 求解平方欧氏 GW。上一轮有符号相对降幅严格小于阈值时继承对偶势，None 取消门槛。
+    EN: Solve squared-Euclidean GW. Reuse duals below the signed relative reduction threshold, or always if None.
     """
     started_total = time.perf_counter()
 
@@ -58,6 +60,9 @@ def solve_gromov(
     if float(tolerance) <= 0.0:
         raise ValueError("tolerance must be strictly positive")
 
+    threshold = warm_start_relative_reduction_threshold
+    if threshold is not None and (not np.isfinite(threshold) or threshold < 0):
+        raise ValueError("warm_start_relative_reduction_threshold must be finite and nonnegative or None")
     cfg = algorithm_config(options)
 
     # CN: 2. 预计算静态项并使用 lower_bound_sparse 初始化
@@ -67,6 +72,7 @@ def solve_gromov(
     current_obj = compute_sqeuclidean_gw_objective(static_terms, src_mass, tgt_mass, current_coupling)
 
     backend_warm_start = None
+    previous_reduction = None
     records: list[GromovIterationRecord] = []
     converged = False
     iterations_run = 0
@@ -90,11 +96,16 @@ def solve_gromov(
 
         # CN: 3b. 求解双线性平衡 OT 子问题
         # EN: 3b. Solve bilinear balanced OT subproblem
+        eligible = threshold is None or (
+            previous_reduction is not None and np.isfinite(previous_reduction)
+            and previous_reduction < threshold
+        )
         inherited = (
             inherited_dual_from_state(backend_warm_start)
-            if backend_warm_start is not None
+            if backend_warm_start is not None and eligible
             else None
         )
+        ot_started = time.perf_counter()
         subproblem = solve_bilinear_subproblem(
             source_points=f,
             target_points=g,
@@ -106,6 +117,7 @@ def solve_gromov(
             inherited_dual=inherited,
             preparation="preserve",
         )
+        ot_seconds = time.perf_counter() - ot_started
         last_subproblem = subproblem
         backend_warm_start = subproblem.state
 
@@ -114,6 +126,7 @@ def solve_gromov(
         next_coupling = subproblem.coupling
         next_obj = compute_sqeuclidean_gw_objective(static_terms, src_mass, tgt_mass, next_coupling)
         rel_change = float(abs(next_obj - current_obj) / max(abs(current_obj), 1.0))
+        previous_reduction = float((current_obj - next_obj) / max(abs(current_obj), 1e-12))
 
         current_coupling = next_coupling
         current_obj = next_obj
@@ -124,6 +137,9 @@ def solve_gromov(
             objective=float(current_obj),
             relative_objective_change=rel_change,
             sparse_nnz=int(current_coupling.nnz),
+            relative_reduction=previous_reduction,
+            warm_start_used=inherited is not None,
+            ot_seconds=ot_seconds,
         )
         records.append(rec)
         if progress_callback is not None:
@@ -131,6 +147,9 @@ def solve_gromov(
 
         if rel_change <= float(tolerance):
             converged = True
+            break
+
+        if stop_callback is not None and stop_callback(current_coupling, iterations_run):
             break
 
     total_wall_time = float(time.perf_counter() - started_total)
@@ -166,6 +185,7 @@ def solve_gromov(
         metadata={
             "initialization": "lower_bound_sparse",
             "outer_update": "full_step",
+            "warm_start_relative_reduction_threshold": threshold,
             "backend": str(cfg.backend),
         },
     )

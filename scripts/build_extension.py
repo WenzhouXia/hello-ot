@@ -17,16 +17,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=["cpp", "native"])
     parser.add_argument("--output", type=Path, default=Path("dist"))
+    parser.add_argument("--sdist-only", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    project = root if (root / "pyproject.toml").is_file() else root.parents[1]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"hello-{args.kind}-build-") as temporary:
         stage = Path(temporary) / "package"
         shutil.copytree(root / "packaging" / args.kind, stage,
                         ignore=shutil.ignore_patterns("__pycache__", "*.egg-info", "build", "dist"))
-        shutil.copy2(root / "LICENSE", stage / "LICENSE")
-        source = root / "src/hello_ot/_native"
+        shutil.copy2(project / "LICENSE", stage / "LICENSE")
+        source = project / "src/hello_ot/_native"
         destination = stage / "native_src"
         destination.mkdir()
         for name in (["solver.cpp", "scan.cpp"] if args.kind == "cpp" else
@@ -39,6 +41,8 @@ def main():
                                 ignore=shutil.ignore_patterns("*.so", "*.pyc", "__pycache__", "build", "*.egg-info", "*.o"))
         subprocess.run([sys.executable, "-c", "import setuptools.build_meta as b; b.build_sdist(" + repr(str(output)) + ")"],
                        cwd=stage, check=True)
+        if args.sdist_only:
+            return
         version = tomllib.loads((stage / "pyproject.toml").read_text())["project"]["version"]
         archive = output / f"hello_ot_{args.kind}-{version}.tar.gz"
         subprocess.run([sys.executable, "-m", "pip", "wheel", str(archive), "--no-deps", "--no-build-isolation",

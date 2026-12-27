@@ -1,8 +1,16 @@
 name: release-ci
 
-on:
+"on":
   push:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/figures/**'
+      - 'PUBLIC_MANIFEST.sha256'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/figures/**'
+      - 'PUBLIC_MANIFEST.sha256'
 
 jobs:
   portable:
@@ -26,8 +34,7 @@ jobs:
           bash scripts/build_cpp_wheel.sh dist/cpp
           python3 -m pip install --no-deps dist/cpp/*.whl
       - name: Verify exported files
-        run: |
-          if test -f PUBLIC_MANIFEST.sha256; then sha256sum --check PUBLIC_MANIFEST.sha256; fi
+        run: sha256sum --check PUBLIC_MANIFEST.sha256
       - name: Run portable release tests
         run: |
           python3 -m pytest -q \

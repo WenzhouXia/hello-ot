@@ -55,7 +55,21 @@ def _fit_pca(files: list[Path], mean: Any, std: Any, *, device: Any, dimension: 
     pca_mean = torch.mean(data, dim=0)
     centered = data - pca_mean
     covariance = centered.T @ centered / float(data.shape[0] - 1)
-    eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
+    if covariance.device.type == "cpu" and covariance.dtype == torch.float32:
+        # CN: 与论文数据生成器使用相同的 CPU 求解器和整数工作区，保持 PCA 坐标方向一致。
+        # EN: Match the paper generator's CPU solver and integer workspace to preserve PCA signs.
+        from scipy.linalg.lapack import ssyevd
+
+        n = covariance.shape[0]
+        values, vectors, info = ssyevd(
+            covariance.numpy(), compute_v=1, lower=1,
+            lwork=1 + 6 * n + 2 * n * n, liwork=3 + 5 * n,
+        )
+        if info != 0:
+            raise RuntimeError(f"ImageNet CPU PCA SSYEVD failed with info={info}")
+        eigenvalues, eigenvectors = torch.from_numpy(values), torch.from_numpy(vectors)
+    else:
+        eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
     order = torch.argsort(eigenvalues, descending=True)[:dimension]
     return pca_mean, eigenvectors[:, order].T
 

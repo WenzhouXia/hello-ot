@@ -33,3 +33,8 @@ POT is distributed under the MIT License; the experiment adapter retains its
 source attribution. IPOT is not part of the hello_ot package.
 The POT license and copyright notice are preserved in
 `paper_experiments/baselines/linear_ot/POT_LICENSE`.
+
+The experiment-only Pointwise GW reference copies the
+`pointwise_gromov_wasserstein` function from POT 0.9.7.post1. The CUDA
+implementation adapts it for equal uniform marginals and squared loss. Both retain POT's MIT
+license in `paper_experiments_gw/common/POT_LICENSE`.

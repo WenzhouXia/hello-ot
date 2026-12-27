@@ -316,4 +316,8 @@ std::vector<torch::Tensor> matrix_initial(torch::Tensor matrix,torch::Tensor g) 
 #undef ROW
     C10_CUDA_KERNEL_LAUNCH_CHECK();return {values.neg_(),ids,torch::stack({stats[1],stats[3]})};
 }
-PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("scan",&scan);m.def("merge",&merge);m.def("raw_scan",&raw_scan);m.def("raw_scan_tiled",&raw_scan_tiled);m.def("matrix_initial",&matrix_initial);}
+PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){
+    m.def("scan",&scan);m.def("merge",&merge);m.def("raw_scan",&raw_scan);
+    m.def("raw_scan_tiled", &raw_scan_tiled, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("matrix_initial",&matrix_initial);
+}

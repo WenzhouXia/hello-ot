@@ -2,6 +2,9 @@
 set -Eeuo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ ! -f "$REPO_ROOT/pyproject.toml" ]]; then
+    REPO_ROOT="$(cd "$REPO_ROOT/../.." && pwd)"
+fi
 if [[ "$#" -gt 1 ]]; then
     echo "usage: bash scripts/create_hello_ot_env.sh [environment_name]" >&2
     exit 2

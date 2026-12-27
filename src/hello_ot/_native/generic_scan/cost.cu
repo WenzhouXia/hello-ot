@@ -134,7 +134,8 @@ torch::Tensor direct_norm(torch::Tensor x,torch::Tensor y,int kind,int variant) 
     TORCH_CHECK(x.is_cuda() && y.is_cuda() && x.device()==y.device(),"Expected same CUDA device");
     TORCH_CHECK(x.scalar_type()==torch::kFloat32 && y.scalar_type()==torch::kFloat32 && x.is_contiguous() && y.is_contiguous(),"Expected contiguous FP32");
     TORCH_CHECK(x.dim()==2 && y.dim()==2 && x.size(1)==y.size(1),"Feature shapes differ");
-    TORCH_CHECK(kind==0 || kind==1,"Only L1/Linf supported");
+    TORCH_CHECK(kind==0 || kind==1 || (kind==2 && variant==8),
+                "FP32 direct L2 requires the tiled 32-coordinate reduction");
     TORCH_CHECK(x.size(0)>0 && y.size(0)>0 && x.size(1)>0,"Expected nonempty inputs");
     const c10::cuda::CUDAGuard guard(x.device());
     auto out=torch::empty({x.size(0),y.size(0)},x.options());
@@ -147,7 +148,15 @@ torch::Tensor direct_norm(torch::Tensor x,torch::Tensor y,int kind,int variant) 
         case 5: launch_direct<2,8,32,4>(x,y,out,kind);break;
         case 6: launch_direct<4,4,64,1>(x,y,out,kind);break;
         case 7: launch_direct<4,4,64,4>(x,y,out,kind);break;
-        case 8: launch_direct<4,4,32,0>(x,y,out,kind);break;
+        case 8:
+            // CN: 低维 L2 沿用原融合扫描每 32 维先独立累加、最后开方的顺序。
+            // EN: Match the former fused L2 scan's 32-coordinate partial sums and final sqrt.
+            if (kind==2) {
+                direct_norm_kernel<4,4,32,0,false,float,true>
+                    <<<dim3((x.size(0)+63)/64,(y.size(0)+63)/64),256,0,at::cuda::getCurrentCUDAStream()>>>(
+                        x.data_ptr<float>(),y.data_ptr<float>(),out.data_ptr<float>(),x.size(0),y.size(0),x.size(1));
+            } else launch_direct<4,4,32,0>(x,y,out,kind);
+            break;
         case 9: launch_direct<4,4,64,0>(x,y,out,kind);break;
         case 10: launch_direct<2,4,32,0>(x,y,out,kind);break;
         default: TORCH_CHECK(false,"Unknown direct-norm variant");
@@ -219,30 +228,11 @@ torch::Tensor dots(torch::Tensor x,torch::Tensor y,double scale) {
     return out;
 }
 
-#include <cub/warp/warp_merge_sort.cuh>
+#include "warp_queue.cuh"
 
-// CN: 沿用HELLO的32槽warp队列和比较规则，所有普通维度共用raw扫描。
-// EN: Retain HELLO's 32-slot warp queue and comparator for raw scans at every ordinary dimension.
-struct RawCandidate {double value;int32_t index;};
-__device__ __forceinline__ bool raw_better(RawCandidate a,RawCandidate b) {
-    return a.value>b.value || (a.value==b.value && a.index>=0 && (b.index<0 || a.index<b.index));
-}
-struct RawCompare {
-    __device__ __forceinline__ bool operator()(const RawCandidate& a,const RawCandidate& b)const{return raw_better(a,b);}
-};
-template<typename Sort>
-__device__ __forceinline__ void raw_merge(RawCandidate (&local)[2],int& count,RawCandidate* queue,RawCandidate* items,typename Sort::TempStorage& storage) {
-    int lane=threadIdx.x%32;RawCandidate values[3]={queue[lane],local[0],local[1]};
-    Sort(storage).Sort(values,RawCompare{});
+template<int K> __device__ __forceinline__ void raw_insert(Candidate (&best)[K],Candidate item) {
     #pragma unroll
-    for(int j=0;j<3;++j)items[lane*3+j]=values[j];
-    __syncwarp();queue[lane]=items[lane];
-    local[0]={-INFINITY,-1};local[1]={-INFINITY,-1};count=0;__syncwarp();
-}
-
-template<int K> __device__ __forceinline__ void raw_insert(RawCandidate (&best)[K],RawCandidate item) {
-    #pragma unroll
-    for(int rank=0;rank<K;++rank)if(raw_better(item,best[rank])){RawCandidate previous=best[rank];best[rank]=item;item=previous;}
+    for(int rank=0;rank<K;++rank)if(better(item,best[rank])){Candidate previous=best[rank];best[rank]=item;item=previous;}
 }
 
 template<int K,typename Dot> __global__ void raw_initial_kernel(const Dot* dots,const double* qb,const double* dbb,
@@ -250,7 +240,7 @@ template<int K,typename Dot> __global__ void raw_initial_kernel(const Dot* dots,
     int lane=threadIdx.x%32;
     if constexpr(K<=2) {
         int row=blockIdx.x,warp=threadIdx.x/32;
-        RawCandidate best[K];
+        Candidate best[K];
         #pragma unroll
         for(int rank=0;rank<K;++rank)best[rank]={-INFINITY,-1};
         if(db_offset && threadIdx.x==0){
@@ -258,23 +248,23 @@ template<int K,typename Dot> __global__ void raw_initial_kernel(const Dot* dots,
             for(int rank=0;rank<K;++rank)best[rank]={values[(int64_t)row*K+rank],indices[(int64_t)row*K+rank]};}
         double bias=qb[row];
         for(int col=threadIdx.x;col<n;col+=256){
-            RawCandidate item={(static_cast<double>(dots[(int64_t)row*n+col])+bias)+dbb[col],col+db_offset};
+            Candidate item={(static_cast<double>(dots[(int64_t)row*n+col])+bias)+dbb[col],col+db_offset};
             raw_insert(best,item);
         }
-        for(int s=16;s;s/=2){RawCandidate other[K];
+        for(int s=16;s;s/=2){Candidate other[K];
             #pragma unroll
             for(int rank=0;rank<K;++rank)other[rank]={__shfl_down_sync(0xffffffffu,best[rank].value,s),__shfl_down_sync(0xffffffffu,best[rank].index,s)};
             #pragma unroll
             for(int rank=0;rank<K;++rank)if(lane+s<32)raw_insert(best,other[rank]);}
-        __shared__ RawCandidate partial[8][K];
+        __shared__ Candidate partial[8][K];
         if(lane==0){
             #pragma unroll
             for(int rank=0;rank<K;++rank)partial[warp][rank]=best[rank];}
         __syncthreads();
         if(warp==0){
             #pragma unroll
-            for(int rank=0;rank<K;++rank)best[rank]=lane<8?partial[lane][rank]:RawCandidate{-INFINITY,-1};
-            for(int s=16;s;s/=2){RawCandidate other[K];
+            for(int rank=0;rank<K;++rank)best[rank]=lane<8?partial[lane][rank]:Candidate{-INFINITY,-1};
+            for(int s=16;s;s/=2){Candidate other[K];
                 #pragma unroll
                 for(int rank=0;rank<K;++rank)other[rank]={__shfl_down_sync(0xffffffffu,best[rank].value,s),__shfl_down_sync(0xffffffffu,best[rank].index,s)};
                 #pragma unroll
@@ -286,18 +276,24 @@ template<int K,typename Dot> __global__ void raw_initial_kernel(const Dot* dots,
         constexpr int W=4;
         int warp=threadIdx.x/32,row=blockIdx.x*W+warp;
         if(row>=q)return;
-        using Sort=cub::WarpMergeSort<RawCandidate,3,32>;
+        using Sort=cub::WarpMergeSort<Candidate,3,32>;
         __shared__ typename Sort::TempStorage storage[W];
-        __shared__ RawCandidate queues[W][32],items[W][96];
-        RawCandidate* queue=queues[warp];
-        queue[lane]=db_offset && lane<K?RawCandidate{values[(int64_t)row*K+lane],indices[(int64_t)row*K+lane]}:RawCandidate{-INFINITY,-1};
-        __syncwarp();RawCandidate local[2]={{-INFINITY,-1},{-INFINITY,-1}};int count=0;
+        __shared__ Candidate queues[W][32];
+        Candidate* queue=queues[warp];
+        queue[lane]=db_offset && lane<K?Candidate{values[(int64_t)row*K+lane],indices[(int64_t)row*K+lane]}:Candidate{-INFINITY,-1};
+        __syncwarp();Candidate local[2]={{-INFINITY,-1},{-INFINITY,-1}};int count=0;
         double bias=qb[row];
-        for(int base=0;base<n;base+=32){int col=base+lane;
-            if(col<n){RawCandidate item={(static_cast<double>(dots[(int64_t)row*n+col])+bias)+dbb[col],col+db_offset};
-                if(raw_better(item,queue[K-1])){local[1]=local[0];local[0]=item;++count;}}
-            if(__any_sync(0xffffffffu,count==2))raw_merge<Sort>(local,count,queue,items[warp],storage[warp]);}
-        raw_merge<Sort>(local,count,queue,items[warp],storage[warp]);
+        for(int base=0;base<n;base+=32){
+            int col=base+lane;
+            if(col<n){
+                Candidate item={(static_cast<double>(dots[(int64_t)row*n+col])+bias)+dbb[col],col+db_offset};
+                if(better(item,queue[K-1])){local[1]=local[0];local[0]=item;++count;}
+            }
+            if(__any_sync(0xffffffffu,count==2))
+                merge_queue<Sort>(local,count,queue,storage[warp]);
+        }
+        if(__any_sync(0xffffffffu,count!=0))
+            merge_queue<Sort>(local,count,queue,storage[warp]);
         if(lane<K){values[(int64_t)row*K+lane]=queue[lane].value;indices[(int64_t)row*K+lane]=queue[lane].index;}
     }
 }
@@ -312,7 +308,10 @@ template<typename Dot> std::vector<torch::Tensor> raw_initial_t(torch::Tensor x,
     TORCH_CHECK(x.size(0)<INT_MAX && y.size(0)<INT_MAX && x.size(1)<INT_MAX,"Raw scan dimensions exceed int32");
     TORCH_CHECK((k==1 || k==2 || k==4 || k==8 || k==16 || k==32) && query_tile>0 && database_tile>0 && (scale==1. || scale==2.),"Invalid raw scan configuration");
     const c10::cuda::CUDAGuard guard(x.device());
-    int qt=std::min<int64_t>({x.size(0),query_tile,2048}),nt=std::min<int64_t>({y.size(0),database_tile,8192}),d=x.size(1);
+    // CN: 由调用方一次规划，常驻和流式复用同一块循环。
+    // EN: Both resident and streamed callers supply a preplanned tile.
+    int qt=std::min<int64_t>(x.size(0),query_tile);
+    int nt=std::min<int64_t>(y.size(0),database_tile),d=x.size(1);
     auto values=torch::empty({x.size(0),k},x.options().dtype(torch::kFloat64));
     auto indices=torch::empty({x.size(0),k},x.options().dtype(torch::kInt32));
     auto scratch=torch::empty({qt,nt},x.options());
@@ -613,7 +612,8 @@ torch::Tensor raw_certificate_tiled(torch::Tensor x,torch::Tensor y,torch::Tenso
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
-    m.def("direct_norm",&direct_norm);m.def("norms",&norms);m.def("finish",&finish);m.def("dots",&dots);m.def("raw_initial",&raw_initial);
+    m.def("direct_norm",&direct_norm);m.def("norms",&norms);m.def("finish",&finish);m.def("dots",&dots);
+    m.def("raw_initial", &raw_initial, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("perturb_cost",&perturb_cost);m.def("certificate",&certificate);m.def("raw_certificate",&raw_certificate);
     m.def("direct_norm_fp64",&direct_norm_fp64);m.def("dots_fp64",&dots_fp64);
     m.def("raw_certificate_tiled",&raw_certificate_tiled);

@@ -25,7 +25,12 @@ def main():
     if len(gpus) != 3 or len(set(gpus)) != 3 or not all(g.isdigit() for g in gpus):
         parser.error("--gpus requires three distinct physical GPU indices")
     root = Path(__file__).resolve().parents[1]
+    if not (root / "pyproject.toml").is_file():
+        root = root.parents[1]
     fixture = root / "tests/fixtures/variants_baseline_32k.npz"
+    suite = root / "tests/hello_ot/public"
+    if not suite.is_dir():
+        suite = root / "tests"
     if not fixture.is_file():
         raise SystemExit(f"Missing fixture: {fixture}")
     args.output = args.output.resolve()
@@ -59,7 +64,7 @@ print(json.dumps(dict(package=str(p),diagnostics=d),default=str))
             with (args.output / f"{name}.log").open("w") as stream:
                 completed = subprocess.run(
                     [sys.executable, "-I", "-m", "pytest", "-q",
-                     str(root / "tests/variants_numerical_equivalence_test.py") +
+                     str(suite / "variants_numerical_equivalence_test.py") +
                      f"::test_{name}_32k_numerical_equivalence", f"--junitxml={xml}"],
                     cwd=root, env=local_env, stdout=stream, stderr=subprocess.STDOUT,
                     timeout=args.timeout)

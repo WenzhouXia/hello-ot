@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
@@ -1183,6 +1184,7 @@ def _assign_state_from_known_dual_directional_scan(
     trace_args: Optional[Dict[str, Any]] = None,
     dot_scale: float = 1.0,
     compute_precision: str = "fp32",
+    scan_gpu_ids: tuple[int, ...] = (),
 ) -> Any:
     """
     CN: 使用某一侧已知 dual 做全局 top-k augment；known_side 指出已知 dual 所在侧。
@@ -1214,25 +1216,60 @@ def _assign_state_from_known_dual_directional_scan(
         known_bias_np = np.asarray(known_dual_np - known_cost_np, dtype=np.float64)
     prepare_inputs_time = float(time.perf_counter() - t_prepare)
 
-    vals_t, topk_idx_t, topk_profile = _topk_ip_indices_streamed_cuda(
-        int(query_np.shape[0]),
-        lambda q_start, q_stop: _make_query_feature_chunk_cuda(
-            query_np,
-            q_start,
-            q_stop,
-            device=device,
-            dtype=torch.float64 if str(compute_precision) == "fp64" else torch.float32,
-        ),
-        database_np,
-        known_bias_np,
-        int(assignment_topk),
-        dot_scale=float(dot_scale),
-        compute_precision=str(compute_precision),
-        device=device,
-        tracer=tracer,
-        trace_args={**(trace_args or {}), "query_side_streamed": True, "database_side_resident": True},
-        trace_prefix="augment.directional_topk_streamed" if query_is_source else "augment.reverse_directional_topk_streamed",
-    )
+    def scan_database(part: slice, scan_device: torch.device):
+        return _topk_ip_indices_streamed_cuda(
+            int(query_np.shape[0]),
+            lambda q_start, q_stop: _make_query_feature_chunk_cuda(
+                query_np, q_start, q_stop, device=scan_device,
+                dtype=torch.float64 if str(compute_precision) == "fp64" else torch.float32,
+            ),
+            database_np[part],
+            known_bias_np[part],
+            int(assignment_topk),
+            dot_scale=float(dot_scale),
+            compute_precision=str(compute_precision),
+            device=scan_device,
+            tracer=tracer,
+            trace_args={**(trace_args or {}), "query_side_streamed": True, "database_side_resident": True},
+            trace_prefix="augment.directional_topk_streamed" if query_is_source else "augment.reverse_directional_topk_streamed",
+        )
+
+    if len(scan_gpu_ids) >= 2 and len(database_np) >= len(scan_gpu_ids):
+        scan_started = time.perf_counter()
+        scan_count = len(scan_gpu_ids)
+
+        def scan_shard(rank: int):
+            start = len(database_np) * rank // scan_count
+            stop = len(database_np) * (rank + 1) // scan_count
+            scan_device = torch.device("cuda", scan_gpu_ids[rank])
+            with torch.cuda.device(scan_device):
+                values, indices, profile = scan_database(slice(start, stop), scan_device)
+            return values, indices, start, profile
+
+        with ThreadPoolExecutor(max_workers=scan_count) as workers:
+            shards = tuple(workers.map(scan_shard, range(scan_count)))
+        merged_at = time.perf_counter()
+        topk = min(int(assignment_topk), len(database_np))
+        vals_t = torch.empty((len(query_np), topk), dtype=torch.float64, device=device)
+        topk_idx_t = torch.empty((len(query_np), topk), dtype=torch.int32, device=device)
+        for start in range(0, len(query_np), 65536):
+            part = slice(start, start + 65536)
+            values = torch.cat([values[part].to(device) for values, _, _, _ in shards], dim=1)
+            indices = torch.cat([
+                indices[part].to(device) + offset for _, indices, offset, _ in shards
+            ], dim=1)
+            order = torch.argsort(values, descending=True, stable=True, dim=1)[:, :topk]
+            vals_t[part] = values.gather(1, order)
+            topk_idx_t[part] = indices.gather(1, order)
+        torch.cuda.synchronize(device)
+        finished = time.perf_counter()
+        topk_profile = {
+            "backend": "inner_product_scan_cuda_sharded", "resident_side": "target",
+            "total_time": finished - scan_started, "shard_merge_time": finished - merged_at,
+            "shard_profiles": [p for _, _, _, p in shards],
+        }
+    else:
+        vals_t, topk_idx_t, topk_profile = scan_database(slice(None), device)
     if bool(defer_state_build) and not bool(include_scaffold):
         raise ValueError("defer_state_build requires include_scaffold=True")
     completion_candidate = None
@@ -1334,6 +1371,8 @@ def _assign_state_from_known_dual_directional_scan(
         "merge_unique_time": float(state_build_stats.get("merge_unique_time", 0.0)),
         "state_build_time": float(state_build_stats.get("state_build_time", 0.0)),
         "topk_backend": str(topk_profile.get("backend", "unknown")),
+        **({"topk_shard_merge_time": topk_profile["shard_merge_time"],
+            "topk_shards": topk_profile["shard_profiles"]} if "shard_profiles" in topk_profile else {}),
         "total_time": float(total_time),
         "untracked_time": max(float(total_time) - float(tracked_time), 0.0),
         "query_side_streamed": bool(query_side_streamed),

@@ -28,8 +28,9 @@ existing scalar convergence metrics are read back. Integer requests 1–32 round
 up to 1/2/4/8/16/32 and truncate the returned width.
 
 Mixed precision uses FP32 feature arithmetic and FP64 potentials, candidates and
-statistics. Solver stopping tolerances are unchanged. The existing `hier_uot`
-FP32 configuration still requires `refinement_forcing_check=False`.
+statistics. Solver stopping tolerances are unchanged. The `hier_uot` refinement
+progress/forcing checks accept all cost precisions and use each level's evaluated
+cost problem with FP64 check arithmetic.
 
 The former inner-product extension and the norm full-scan CUDA kernels are
 removed from production sources and native-wheel builds. The norm extension

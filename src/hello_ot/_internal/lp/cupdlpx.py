@@ -675,6 +675,103 @@ class CuPDLPxSolver(LPSolver):
         trace_args: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> SolverResult:
+        def solve_attempt(params, primal_start, dual_start):
+            return self._solve_once(
+                c, A_csc, b_eq, lb, ub, n_eqs,
+                tolerance=tolerance,
+                warm_start_primal=primal_start,
+                warm_start_dual=dual_start,
+                verbose=verbose,
+                lp_form=lp_form,
+                dual_form_data=dual_form_data,
+                solver_params=params,
+                trace_collector=trace_collector,
+                trace_prefix=trace_prefix,
+                trace_args=trace_args,
+                **kwargs,
+            )
+
+        result = solve_attempt(solver_params, warm_start_primal, warm_start_dual)
+        if self.bound_objective_rescaling != "auto" or result.termination_reason != "NUMERICAL_DIVERGENCE":
+            return result
+
+        initial_params = dict(solver_params or {})
+        initial_rescaling = bool(initial_params.get("bound_objective_rescaling", False))
+        has_warm_start = (
+            warm_start_primal is not None
+            or warm_start_dual is not None
+            or initial_params.get("continuation_state") is not None
+        )
+        retries = []
+        if not initial_rescaling:
+            retries.append((True, has_warm_start))
+        if has_warm_start:
+            retries.extend(((False, False), (True, False)))
+        if not retries:
+            return result
+
+        # CN: 只记录失败尝试的标量，下一次求解前释放上一次的解向量。
+        # EN: Keep only scalar diagnostics from failed attempts so their solutions can be released.
+        attempts = [(initial_rescaling, has_warm_start, result.termination_reason, result.iterations)]
+        first_gap = result.gap
+        first_runtime = result.duration
+        for rescale, use_warm_start in retries:
+            if result.termination_reason != "NUMERICAL_DIVERGENCE":
+                break
+            logger.warning(
+                "  NUMERICAL_DIVERGENCE; retry with bound_objective_rescaling=%s, warm_start=%s",
+                rescale, use_warm_start,
+            )
+            del result
+            retry_params = {**initial_params, "bound_objective_rescaling": rescale}
+            if not use_warm_start:
+                retry_params.pop("continuation_state", None)
+            result = solve_attempt(
+                retry_params,
+                warm_start_primal if use_warm_start else None,
+                warm_start_dual if use_warm_start else None,
+            )
+            attempts.append((rescale, use_warm_start, result.termination_reason, result.iterations))
+
+        result.solver_diag = {
+            **(result.solver_diag or {}),
+            "fallback_bound_objective_rescaling": any(attempt[0] for attempt in attempts[1:]),
+            "fallback_first_termination_reason": attempts[0][2],
+            "fallback_first_iterations": attempts[0][3],
+            "fallback_first_runtime_sec": first_runtime,
+            "fallback_first_rel_obj_gap": first_gap,
+            "fallback_attempts": [
+                {
+                    "bound_objective_rescaling": rescale,
+                    "warm_start": use_warm_start,
+                    "termination_reason": reason,
+                    "iterations": iterations,
+                }
+                for rescale, use_warm_start, reason, iterations in attempts
+            ],
+        }
+        return result
+
+    def _solve_once(
+        self,
+        c,
+        A_csc,
+        b_eq,
+        lb,
+        ub,
+        n_eqs,
+        tolerance: Dict[str, float] = {"objective": 1e-6, "primal": 1e-6, "dual": 1e-6},
+        warm_start_primal=None,
+        warm_start_dual=None,
+        verbose=0,
+        lp_form: str = "primal",
+        dual_form_data: Optional[Dict[str, Any]] = None,
+        solver_params: Optional[Dict[str, Any]] = None,
+        trace_collector=None,
+        trace_prefix: str = "lp_backend",
+        trace_args: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> SolverResult:
         if not CUPDLPX_AVAILABLE:
             raise ImportError("pycupdlpx module not installed.")
 
@@ -1147,6 +1244,13 @@ class CuPDLPxSolver(LPSolver):
                 if native_memory_enabled and TORCH_AVAILABLE and torch.cuda.is_available():
                     pre_native_torch_alloc_mib = float(torch.cuda.memory_allocated(torch.cuda.current_device())) / float(1024 ** 2)
                 result_dict = solver.solve(params)
+                # CN: C++ 报告整卡峰值，扣除任务期间固定的独立占卡进程。
+                # EN: The native peak covers the whole device; subtract the independent holder fixed throughout the task.
+                held_bytes = int(os.environ.get('UOT_GPU_RESERVATION_BYTES', '0'))
+                if held_bytes and isinstance(result_dict, dict) and result_dict.get('peak_gpu_mem_mib') is not None:
+                    result_dict = dict(result_dict)
+                    result_dict['peak_gpu_mem_mib_raw'] = result_dict['peak_gpu_mem_mib']
+                    result_dict['peak_gpu_mem_mib'] = max(0., float(result_dict['peak_gpu_mem_mib'])-held_bytes/1024**2)
                 peak_gpu_mem = result_dict.get("peak_gpu_mem_mib", None) if isinstance(result_dict, dict) else None
                 try:
                     peak_gpu_mem_float = None if peak_gpu_mem is None else float(peak_gpu_mem)
@@ -1291,51 +1395,6 @@ class CuPDLPxSolver(LPSolver):
                     stage,
                     exc,
                 )
-
-        if (
-            isinstance(result_dict, dict)
-            and result_dict.get("termination_reason") == "NUMERICAL_DIVERGENCE"
-            and self.bound_objective_rescaling == "auto"
-            and not bool(params.get("bound_objective_rescaling", False))
-        ):
-            logger.warning("  NUMERICAL_DIVERGENCE; retry with bound_objective_rescaling=True")
-            retry_solver_params = dict(solver_params_local)
-            retry_solver_params["bound_objective_rescaling"] = True
-            retry_kwargs = dict(kwargs)
-            if device_problem_data is not None:
-                retry_kwargs["device_problem_data"] = device_problem_data
-            retry_solver = type(self)(bound_objective_rescaling=True)
-            retry_result = retry_solver.solve(
-                c,
-                A_csc,
-                b_eq,
-                lb,
-                ub,
-                n_eqs,
-                tolerance=tolerance,
-                warm_start_primal=warm_start_primal,
-                warm_start_dual=warm_start_dual,
-                verbose=verbose,
-                lp_form=form,
-                dual_form_data=dual_form_data,
-                solver_params=retry_solver_params,
-                trace_collector=trace_collector,
-                trace_prefix=trace_prefix,
-                trace_args=trace_args,
-                **retry_kwargs,
-            )
-            retry_diag = dict(retry_result.solver_diag or {})
-            retry_diag.update(
-                {
-                    "fallback_bound_objective_rescaling": True,
-                    "fallback_first_termination_reason": result_dict.get("termination_reason"),
-                    "fallback_first_iterations": int(result_dict.get("iterations", 0) or 0),
-                    "fallback_first_runtime_sec": float(result_dict.get("runtime_sec", 0.0) or 0.0),
-                    "fallback_first_rel_obj_gap": float(result_dict.get("rel_obj_gap") or float("nan")),
-                }
-            )
-            retry_result.solver_diag = retry_diag
-            return retry_result
 
         if isinstance(result_dict, dict) and result_dict.get("trace_snapshots") is not None:
             solver_diag["trace_snapshots"] = result_dict.get("trace_snapshots")

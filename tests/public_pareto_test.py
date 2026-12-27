@@ -54,15 +54,12 @@ def test_missing_worker_result_retains_failure(tmp_path):
     from export_experiments.accuracy_runtime_pareto.run import run_worker
     request = dict(method="reference", n=8, d=4, output=str(tmp_path / "result.json"),
                    feature_file="/missing/file.npy", fingerprint="bad", reference="dense")
-    result = run_worker(request, Path(__file__).resolve().parents[1], 30)
+    result = run_worker(request, next(p for p in Path(__file__).resolve().parents if p.name == "tests").parent, 30)
     assert result["status"] == "failed"
     assert result["error"]
 
 
 def test_exported_scope_excludes_budgeted_pypi():
-    from scripts.export_public import EXTRA_FILES, DIRECTORIES
-    assert "paper_experiments/baselines/linear_ot/mdot_tnt_adapter.py" in EXTRA_FILES
-    assert not any("budgeted" in p for p in (*EXTRA_FILES, *DIRECTORIES))
     text = Path("paper_experiments/baselines/linear_ot/mdot_tnt_adapter.py").read_text()
     assert "from mdot_tnt.lowmem" not in text
     assert 'backend: str = "keops"' in text

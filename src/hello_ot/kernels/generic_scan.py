@@ -56,7 +56,7 @@ def _check(x, y, k, *vectors):
             raise ValueError("generic scan requires matching CUDA FP64 bias vectors")
 
 
-def _workspace_budget(x):
+def _workspace_budget(x, *, output_bytes=0):
     """
     CN: 所有设备扫描共用临时空间上限，并允许复用allocator缓存。
     EN: Share a device-scan scratch limit while allowing allocator-cache reuse.
@@ -69,7 +69,7 @@ def _workspace_budget(x):
         """
         free,_=torch.cuda.mem_get_info(x.device)
         return free+torch.cuda.memory_reserved(x.device)-torch.cuda.memory_allocated(x.device)
-    return _BUDGETS.get(x.device,allocated,query)
+    return _BUDGETS.get(x.device,allocated,query,output_bytes=output_bytes)
 
 
 def _retry_workspace_oom(function):
@@ -111,8 +111,9 @@ def _tile_shape(x, y, k, *, pricing, matrix, workspace_bytes=None, matrix_bytes=
     EN: Bound cost matrices, column candidates, merges and coordinate copies, allowing tiling of either side.
     """
     automatic_budget=workspace_bytes is None
+    output_bytes = 16*k*(len(x) + (len(y) if pricing else 0))
     if automatic_budget:
-        workspace_bytes = _workspace_budget(x)
+        workspace_bytes = _workspace_budget(x, output_bytes=output_bytes)
     target_blocks = 2 * torch.cuda.get_device_properties(x.device).multi_processor_count if x.is_cuda else 256
     d = x.shape[1]
     x_copy_bytes = d * (cast_bytes + (0 if x.is_contiguous() else x.element_size()))
@@ -125,7 +126,8 @@ def _tile_shape(x, y, k, *, pricing, matrix, workspace_bytes=None, matrix_bytes=
         # CN: 旧预算过低时也重新采样，避免外部释放显存后仍被旧快照拒绝。
         # EN: Resample overly restrictive snapshots too, avoiding rejection after external memory is released.
         _BUDGETS.invalidate(x.device)
-        return _cached_scan_tile(*arguments[:3],_workspace_budget(x),*arguments[4:])
+        budget = _workspace_budget(x, output_bytes=output_bytes)
+        return _cached_scan_tile(*arguments[:3],budget,*arguments[4:])
 
 
 def _merge(old, incoming, k):
@@ -217,7 +219,8 @@ def _add_perturbation(matrix, perturbation, row, col):
 
 @_retry_workspace_oom
 def directional(x, y, db_bias, k, kind, *, query_bias=None, dot_scale=2., workspace_bytes=None,
-                minimum=False, perturbation=None, collect_statistics=False, compute_precision=0, raw_extras=None):
+                minimum=False, perturbation=None, collect_statistics=False, compute_precision=0, raw_extras=None,
+                tile_limits=None, planned_tiles=None):
     """
     CN: 返回降序分数；raw严格使用传入偏置，norm分数为dual减cost。
     EN: Return descending scores; raw uses supplied biases and norm scores equal dual minus cost.
@@ -238,23 +241,34 @@ def directional(x, y, db_bias, k, kind, *, query_bias=None, dot_scale=2., worksp
         raise ValueError("dot_scale must be exactly 1 or 2")
     matrix, config = (True, 2) if raw else _initial_policy(x.shape[1], kind)
     matrix |= p is not None or compute_precision == 1
-    module = _module("initial_small" if k == 1 else "initial")
+    initial = "initial_small" if k == 1 else "initial"
     empty = db_bias.new_empty(0)
     flag = torch.empty(0, dtype=torch.int32, device=x.device)
     if not raw and k==1 and x.shape[1]<=32 and p is None and workspace_bytes is None and all(value.is_contiguous() for value in (x,y,db_bias)) and y.numel()*y.element_size()+2*2**20<=_workspace_budget(x):
-        result=module.direct_top1(x,y,db_bias,kind,compute_precision,collect_statistics)
+        result=_module(initial).direct_top1(x,y,db_bias,kind,compute_precision,collect_statistics)
         values,indices=result[:2]
         return ((values if minimum else values.neg_()),indices,*([result[2]] if collect_statistics else []))
     # CN: 直接距离核只分配最终候选，无需矩阵规划或分块包装。
     # EN: Direct-distance kernels allocate only final candidates and need no matrix planning or tile wrappers.
     if not matrix and workspace_bytes is None and all(value.is_contiguous() for value in (x,y,db_bias)):
-        result = module.topk(x,y,db_bias,kind,config,x.new_empty(0),0,empty,empty,flag,k,
+        result = _module(initial).topk(x,y,db_bias,kind,config,x.new_empty(0),0,empty,empty,flag,k,
                              *([True] if collect_statistics else []))
         values, indices = result[:2]
         return ((values if minimum else values.neg_()), indices, *result[2:])
-    qt, nt = _tile_shape(x, y, k, pricing=False, matrix=matrix, workspace_bytes=workspace_bytes,
-                         cast_bytes=8 if raw and compute_precision == 1 and x.dtype!=torch.float64 else 0,
-                         matrix_bytes=_matrix_workspace_bytes(x,compute_precision,p,raw_extras))
+    if planned_tiles is None:
+        qt, nt = _tile_shape(x, y, k, pricing=False, matrix=matrix, workspace_bytes=workspace_bytes,
+                             tile_limits=tile_limits,
+                             cast_bytes=8 if raw and compute_precision == 1 and x.dtype!=torch.float64 else 0,
+                             matrix_bytes=_matrix_workspace_bytes(x,compute_precision,p,raw_extras))
+    else:
+        qt, nt = min(len(x), planned_tiles[0]), min(len(y), planned_tiles[1])
+        if min(qt, nt) <= 0:
+            raise ValueError('planned scan tiles must be positive')
+    if (raw and raw_extras is None and (compute_precision == 0 or x.dtype == torch.float64)
+            and all(t.is_contiguous() for t in (x, y, query_bias, db_bias))):
+        values, ids = _module("cost").raw_initial(x, y, query_bias, db_bias, k, qt, nt, dot_scale)
+        return (values.neg_() if minimum else values), ids.long()
+    module = _module(initial)
     one_query_tile = qt >= len(x)
     out = None if one_query_tile else torch.empty((len(x), k), dtype=torch.float64, device=x.device)
     ids = None if one_query_tile else torch.empty((len(x), k), dtype=torch.int64, device=x.device)
@@ -306,6 +320,40 @@ def directional(x, y, db_bias, k, kind, *, query_bias=None, dot_scale=2., worksp
     return (out, ids, fixed_statistics) if collect_statistics else (out, ids)
 
 
+def batched_raw_pricing(left, right, f, g, k, workspace_bytes):
+    """
+    CN: 对零基准成本的 FP64 点积模型逐分支选边，限制同时物化的点积矩阵大小。
+    EN: Rank FP64 raw dot products with zero cost offsets, bounding concurrent matrix storage.
+    """
+    batch, n = f.shape
+    m = g.shape[1]
+    if (min(batch, n, m) <= 0 or not 1 <= k <= min(32, n, m) or g.shape != (batch, m)
+            or left.ndim != 3 or right.ndim != 3 or left.shape[:2] != f.shape
+            or right.shape[:2] != g.shape or left.shape[2] != right.shape[2]):
+        raise ValueError("Incompatible batched raw pricing dimensions")
+    if not all(t.is_cuda and t.device == f.device and t.dtype == torch.float64
+               for t in (left, right, f, g)):
+        raise ValueError("Batched raw pricing requires one CUDA device and FP64 inputs")
+    width = min(batch, 65535, workspace_bytes // (8 * n * m))
+    if width < 1:
+        raise ValueError("Batch workspace must fit one dot-product matrix")
+    scan = _module("pricing").batched_raw
+    keys, scores, stats = [], [], []
+    for start in range(0, batch, width):
+        part = slice(start, start + width)
+        # CN: 保持逐支 DGEMM 的舍入顺序，避免并列分数改变候选边。
+        # EN: Keep per-branch DGEMM rounding so near ties retain their candidate order.
+        dots = left.new_empty((min(width, batch - start), n, m))
+        for i, (x, y) in enumerate(zip(left[part].unbind(), right[part].unbind())):
+            torch.mm(x, y.T, out=dots[i])
+        edges, values, totals = scan(dots, f[part], g[part], k)
+        del dots
+        keys.extend(edges.unbind())
+        scores.extend(values.unbind())
+        stats.append(totals)
+    return keys, scores, torch.cat(stats)
+
+
 def _raw_dots(x, y, dot_scale, compute_precision=0, extras=None):
     """
     CN: 仅转换当前坐标块；平方成本扰动保留独立低秩列的点积精度。
@@ -327,7 +375,7 @@ def _raw_dots(x, y, dot_scale, compute_precision=0, extras=None):
 @_retry_workspace_oom
 def bidirectional(x, y, f, g, k, kind, *, raw_costs=None, raw_biases=None,
                   dot_scale=2., workspace_bytes=None, perturbation=None, compute_precision=0, raw_extras=None, tile_limits=None,
-                  planned_tiles=None):
+                  planned_tiles=None, column_state=None):
     """
     CN: 双向候选跨两侧分块合并；完整统计每个点对累计一次。
     EN: Merge bidirectional candidates across both tile axes; count each pair once in full statistics.
@@ -370,12 +418,23 @@ def bidirectional(x, y, f, g, k, kind, *, raw_costs=None, raw_biases=None,
         return a[0],a[1].long(),a[2],a[3].long(),a[4][0],a[4][1],a[0].amax().clamp_min(0),a[4][3],a[4][2].long()
     module = _module("pricing_small" if k <= 2 else "pricing")
     empty = f.new_empty(0)
-    one_tile = qt >= len(x) and nt >= len(y)
+    # CN: 上传新批次时行队列重置，列队列沿用上一批次的全局索引。
+    # EN: Reset row queues on upload, retaining global column winners across chunks.
+    one_tile = column_state is None and qt >= len(x) and nt >= len(y)
     rv = None if one_tile else torch.empty((len(x), k), dtype=torch.float64, device=x.device)
     ri = None if one_tile else torch.empty((len(x), k), dtype=torch.int64, device=x.device)
-    cv = None if one_tile else torch.empty((len(y), k), dtype=torch.float64, device=x.device)
-    ci = None if one_tile else torch.empty((len(y), k), dtype=torch.int64, device=x.device)
+    row_base = 0
+    cv = ci = None
+    if column_state is not None:
+        cv, ci, row_base = column_state
+        if (k < 8 or planned_tiles is None or cv.shape != (len(y), k) or ci.shape != cv.shape
+                or row_base < 0 or row_base + len(x) >= 2**31):
+            raise ValueError("Invalid streamed column queues")
+    elif not one_tile:
+        cv = torch.empty((len(y), k), dtype=torch.float64, device=x.device)
+        ci = torch.empty((len(y), k), dtype=torch.int64, device=x.device)
     total = None if one_tile else torch.zeros(5, dtype=torch.float64, device=x.device)
+    carry = k >= 8 and not one_tile
     for i in range(0, len(x), qt):
         xx, ff = x[i:i + qt].contiguous(), f[i:i + qt].contiguous()
         nxx = nx[i:i + qt].contiguous() if raw else (_module("cost").norms(xx) if matrix and kind == 2 and compute_precision == 0 else empty)
@@ -386,13 +445,23 @@ def bidirectional(x, y, f, g, k, kind, *, raw_costs=None, raw_biases=None,
             if raw:
                 extras = None if raw_extras is None else (raw_extras[0][i:i+qt], raw_extras[1][j:j+nt], raw_extras[2])
                 m = _raw_dots(xx, yy, dot_scale, compute_precision, extras)
+            elif not matrix and k >= 8:
+                # CN: 保留原分块预算，复用原列候选空间生成 FP32 距离块。
+                # EN: Keep the existing plan and use the former column scratch for FP32 distances.
+                m = _module("cost").direct_norm(xx, yy, kind, 8)
             else:
                 m = _matrix(xx, yy, kind, nxx, nyy, compute_precision) if matrix else x.new_empty(0)
                 if p is not None:
                     m = _add_perturbation(m, p, i, j)
+            # CN: 两个方向按全局编号原地更新，统计量每个点对仅累加一次。
+            # EN: Update both queues in place with global IDs and count each pair once.
+            state = ([rv[i:i+qt], ri[i:i+qt], cv[j:j+nt], ci[j:j+nt], total], row_base+i, j) if carry else ()
             a = module.scan(xx, yy, ff, gg, kind, k, m, raw, nxx if raw else empty, nyy if raw else empty,
-                            qb[i:i + qt].contiguous() if raw else empty, dbb[j:j + nt].contiguous() if raw else empty)
+                            qb[i:i + qt].contiguous() if raw else empty, dbb[j:j + nt].contiguous() if raw else empty,
+                            *state)
             del m
+            if carry:
+                continue
             if one_tile:
                 return *a[:4], a[4][0], a[4][1], a[4][2], a[4][3], a[4][4].long()
             best = _merge(best, (a[0], _shift(a[1], j)), k)
@@ -401,12 +470,14 @@ def bidirectional(x, y, f, g, k, kind, *, raw_costs=None, raw_biases=None,
             total[:2].add_(a[4][:2])
             total[2:4].copy_(torch.maximum(total[2:4], a[4][2:4]))
             total[4].add_(a[4][4])
-        rv[i:i + len(xx)], ri[i:i + len(xx)] = best
+        if not carry:
+            rv[i:i + len(xx)], ri[i:i + len(xx)] = best
     return rv, ri, cv, ci, total[0], total[1], total[2], total[3], total[4].long()
 
 
 @_retry_workspace_oom
-def _raw_certificate_stats(x,y,nx,ny,f,g,*,dot_scale=2.,compute_denominator=True,compute_precision=0,workspace_bytes=None,caller_layout=False):
+def _raw_certificate_stats(x,y,nx,ny,f,g,*,dot_scale=2.,compute_denominator=True,compute_precision=0,
+                           workspace_bytes=None,caller_layout=False,tile_limits=None):
     """
     CN: 一个原生执行器复用点积缓冲、累计所有统计；两种返回ABI共用同一实现。
     EN: Reuse dot scratch and accumulate all statistics in one native executor, shared by both return ABIs.
@@ -414,6 +485,7 @@ def _raw_certificate_stats(x,y,nx,ny,f,g,*,dot_scale=2.,compute_denominator=True
     _check(x,y,1,(nx,len(x)),(ny,len(y)),(f,len(x)),(g,len(y)))
     if dot_scale not in (1.,2.) or compute_precision not in (0,1):raise ValueError('invalid raw certificate scale or precision')
     qt,nt=_tile_shape(x,y,1,pricing=False,matrix=True,workspace_bytes=workspace_bytes,
+        tile_limits=tile_limits,
         cast_bytes=8 if compute_precision==1 and x.dtype!=torch.float64 else 0,
         matrix_bytes=_matrix_workspace_bytes(x,compute_precision,None))
     return _module('cost').raw_certificate_tiled(x,y,nx,ny,f,g,qt,nt,dot_scale,
@@ -422,7 +494,7 @@ def _raw_certificate_stats(x,y,nx,ny,f,g,*,dot_scale=2.,compute_denominator=True
 
 @_retry_workspace_oom
 def certificate_only(x, y, f, g, kind, *, perturbation=None, compute_denominator=True, workspace_bytes=None, compute_precision=0,
-                     raw_costs=None, dot_scale=2.):
+                     raw_costs=None, dot_scale=2., tile_limits=None):
     """
     CN: 两侧分块生成成本并归约完整证书，不运行top-k或分配候选缓冲。
     EN: Generate tiled costs and reduce the full certificate without top-k work or candidate buffers.
@@ -438,10 +510,11 @@ def certificate_only(x, y, f, g, kind, *, perturbation=None, compute_denominator
         if dot_scale not in (1., 2.) or perturbation is not None:
             raise ValueError("raw certificates require dot_scale 1 or 2 and encoded perturbation")
         total=_raw_certificate_stats(x,y,*raw_costs,f,g,dot_scale=dot_scale,compute_denominator=compute_denominator,
-            compute_precision=compute_precision,workspace_bytes=workspace_bytes)
+            compute_precision=compute_precision,workspace_bytes=workspace_bytes,tile_limits=tile_limits)
         return total[0],total[1],total[2],total[3],total[4].long()
     p = _norm_perturbation(x, y, perturbation)
     qt, nt = _tile_shape(x, y, 1, pricing=False, matrix=True, workspace_bytes=workspace_bytes,
+                         tile_limits=tile_limits,
                          matrix_bytes=_matrix_workspace_bytes(x,compute_precision,p))
     cost = _module("cost")
     total = None
@@ -576,7 +649,7 @@ class ScanExtension:
 
     def fused_bidir_topk_stats_raw(self, query_feat, db_feat, query_cost, db_cost, query_bias, db_bias,
                                   query_tile, db_tile, col_reduce_tile, k, compute_stats,
-                                  collect_linf_stats, collect_timing, col_kernel, dot_scale):
+                                  collect_linf_stats, collect_timing, col_kernel, dot_scale, *, column_state=None):
         """
         CN: 保留原FP64成本和score结合顺序，直接执行调用方计划；退役计时槽返回零。
         EN: Preserve FP64 cost/score association and consume caller plans directly, returning zeros in the retired timing slot.
@@ -591,7 +664,9 @@ class ScanExtension:
         self._record("raw_pricing")
         if k<=2 and all(value.is_contiguous() for value in (x,y,nx,ny,qb,dbb)):
             return _module("pricing_small").raw_scan_tiled(x,y,nx,ny,qb,dbb,k,dot_scale,compute_stats,collect_linf_stats,query_tile,db_tile)
-        r=bidirectional(x,y,qb,dbb,k,3,raw_costs=(nx,ny),raw_biases=(qb,dbb),dot_scale=dot_scale,planned_tiles=(query_tile,db_tile))
+        r=bidirectional(x,y,qb,dbb,k,3,raw_costs=(nx,ny),raw_biases=(qb,dbb),dot_scale=dot_scale,
+                        planned_tiles=(query_tile,db_tile),column_state=column_state)
         stats=torch.stack((r[4],r[5],r[8].double(),r[7] if collect_linf_stats else r[7].new_zeros(())))
         if not compute_stats:stats.zero_()
-        return [r[0],r[1].to(torch.int32),r[2],r[3].to(torch.int32),stats,torch.zeros(4,dtype=torch.float64,device="cpu")]
+        col_ids = r[3] if column_state is not None else r[3].to(torch.int32)
+        return [r[0],r[1].to(torch.int32),r[2],col_ids,stats,torch.zeros(4,dtype=torch.float64,device="cpu")]

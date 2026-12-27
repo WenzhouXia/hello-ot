@@ -9,6 +9,8 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if not (ROOT / "pyproject.toml").is_file():
+    ROOT = ROOT.parents[1]
 
 
 def project_version(path):

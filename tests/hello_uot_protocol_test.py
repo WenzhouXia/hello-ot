@@ -70,16 +70,26 @@ def test_only_explicit_target_potential_warm_starts_first_oracle(monkeypatch, ex
     assert calls[0]['config'].cost_perturbation == 'on'
 
 
-def test_negative_direction_retries_once_then_fails(monkeypatch):
+def test_negative_direction_retries_tighter_then_fails(monkeypatch):
     """
     CN: 负方向必须收紧十倍重试，仍非法则失败。
     EN: A negative direction must retry tenfold tighter and fail if still invalid.
     """
-    calls = controlled(monkeypatch, [-.1, -.1])
+    calls = controlled(monkeypatch, [-.1]*5)
     with pytest.raises(RuntimeError, match='Invalid FW oracle after refinement'):
         algo.solve_unbalanced(np.zeros((2, 1)), np.ones((2, 1)), initialization=None)
-    assert len(calls) == 2
+    assert len(calls) == 5
     assert calls[1]['config'].lp_tolerance == pytest.approx(calls[0]['config'].lp_tolerance/10)
+    assert calls[-1]['config'].lp_tolerance == pytest.approx(calls[0]['config'].lp_tolerance/10000)
+
+
+def test_negative_direction_can_need_multiple_refinements(monkeypatch):
+    calls = controlled(monkeypatch, [-.1, -.01, 0.])
+    result = algo.solve_unbalanced(np.zeros((2, 1)), np.ones((2, 1)),
+                                  initialization=None, max_iterations=1)
+    assert len(calls) == 3
+    assert result.metadata['oracle_audit'][0]['refinement_attempts'] == 2
+    assert not result.converged
 
 
 def test_negative_direction_can_be_repaired_by_retry(monkeypatch):
@@ -102,6 +112,18 @@ def test_invalid_dual_bound_is_not_clamped_to_convergence():
     """
     with pytest.raises(FloatingPointError, match='Invalid UOT'):
         algo._relative_primal_dual_gap(1., 2.)
+
+
+def test_correction_iteration_budget_is_a_distinct_terminal_condition(monkeypatch):
+    from scipy.optimize import OptimizeResult
+    from hello_ot.variants.unbalanced.dual_atoms import DualAtomMixture
+    mixture = DualAtomMixture(np.zeros((2, 2)), np.zeros((2, 2)), np.array([1., 0.]))
+    monkeypatch.setattr(correction, '_minimize_atom_weights', lambda *a, **k:
+        OptimizeResult(x=np.array([1., 0.]), success=False, status=1,
+                       message='STOP: TOTAL NO. OF ITERATIONS REACHED LIMIT', nit=200))
+    with pytest.raises(correction.CorrectionIterationLimit):
+        correction.fully_correct_atom_weights(mixture, np.log([.5, .5]), np.log([.5, .5]),
+                                             1., 1., 1., 1.)
 
 
 def test_optimizer_failure_is_explicit(monkeypatch):

@@ -7,7 +7,7 @@ from pathlib import Path
 import setuptools
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = next(p for p in Path(__file__).resolve().parents if p.name == "tests").parent
 
 
 def test_default_setup_does_not_import_native_build_toolchain(monkeypatch) -> None:

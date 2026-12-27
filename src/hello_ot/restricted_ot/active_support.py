@@ -424,13 +424,14 @@ class ActiveSupport:
         keep = self._coerce_array(mask, np.bool_)
         if int(keep.numel()) != self.size:
             raise ValueError("pruning mask length must match active support size")
-        self.rows = self.rows[keep]
-        self.cols = self.cols[keep]
-        self.c_vec = self.c_vec[keep]
-        self.x_prev = self.x_prev[keep]
-        self.keys = self.keys[keep]
+        positions = torch.nonzero(keep, as_tuple=True)[0]
+        self.rows = self.rows.index_select(0, positions)
+        self.cols = self.cols.index_select(0, positions)
+        self.c_vec = self.c_vec.index_select(0, positions)
+        self.x_prev = self.x_prev.index_select(0, positions)
+        self.keys = self.keys.index_select(0, positions)
         if self.creation_iteration is not None:
-            self.creation_iteration = self.creation_iteration[keep]
+            self.creation_iteration = self.creation_iteration.index_select(0, positions)
         self.invalidate_order_cache()
 
     def to(self, device: Any) -> "ActiveSupport":

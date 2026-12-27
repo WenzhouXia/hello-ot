@@ -25,13 +25,22 @@ def normalize_masses(a, b):
     return a, b
 
 
-def northwest(a, b):
+def northwest(a, b, *, fixed_order=False):
     """
     CN: 合并累计质量边界，在 GPU 构造含退化零边的 northwest-corner basis。
     EN: Merge cumulative marginal boundaries on GPU, retaining degenerate northwest-corner edges.
     """
     n, m, device = len(a), len(b), a.device
-    boundaries = torch.cat((a.cumsum(0)[:-1], b.cumsum(0)[:-1]))
+    if fixed_order and a.is_cuda:
+        # CN: 两条独立的行扫描避免长向量 CUDA 前缀和的跨块累加顺序漂移。
+        # EN: Two independent row scans avoid order-dependent inter-block sums for long CUDA vectors.
+        masses = a.new_zeros((2, max(n, m)))
+        masses[0, :n] = a
+        masses[1, :m] = b
+        prefix = masses.cumsum(1)
+        boundaries = torch.cat((prefix[0, :n-1], prefix[1, :m-1]))
+    else:
+        boundaries = torch.cat((a.cumsum(0)[:-1], b.cumsum(0)[:-1]))
     order = torch.argsort(boundaries, stable=True)
     src = order < n - 1
     rows = torch.cat((torch.zeros(1, dtype=torch.int64, device=device), src.long().cumsum(0)))
@@ -111,6 +120,7 @@ class Support:
         entry = tracker.begin_lp(metadata={"support_size": edges}) if tracker else None
         driver = DriverMemoryTracker(device=rows.device.index, enabled=tracker is not None)
         result = CuPDLPxSolver().solve(costs, None, rhs, 0.0, float("inf"), vertices,
+            tolerance={name: config.lp_tolerance for name in ("objective", "primal", "dual")},
             warm_start_primal=self.values, warm_start_dual=dual, device_problem_data=payload,
             trace_args={"lp_entry_used_mem_mib": driver.current_mib},
             solver_params=_termination_solver_params({"return_device": "cuda", "vector_sum_mode": "direct_reduce",

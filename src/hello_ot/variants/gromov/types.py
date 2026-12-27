@@ -19,6 +19,9 @@ class GromovIterationRecord(RecordMapping):
     objective: float
     relative_objective_change: float
     sparse_nnz: int
+    relative_reduction: float | None = None
+    warm_start_used: bool = False
+    ot_seconds: float | None = None
 
 
 @dataclass(frozen=True)

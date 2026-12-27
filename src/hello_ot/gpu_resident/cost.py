@@ -25,7 +25,16 @@ class Cost:
     seed: int = 0
     source_extra: torch.Tensor | None = None
     target_extra: torch.Tensor | None = None
-    workspace_bytes: int = 64 * 1024**2
+    workspace_bytes: int | None = None
+
+    def tile_budget(self):
+        """
+        CN: 稀疏取值和粗层代价块使用与扫描相同的自动上限。
+        EN: Use the scan budget for sparse gathers and coarse cost tiles.
+        """
+        from hello_ot.kernels.generic_scan import _workspace_budget
+
+        return self.workspace_bytes if self.workspace_bytes is not None else _workspace_budget(self.source)
 
     def sliced(self, n, m, precision):
         return replace(self, source=self.source[:n], target=self.target[:m],
@@ -58,7 +67,7 @@ class Cost:
 
     def pairs(self, rows, cols):
         output = torch.empty(rows.numel(), device=self.source.device, dtype=torch.float64)
-        block = max(1, min(65536, self.workspace_bytes // max(1, self.source.shape[1] * 32)))
+        block = max(1, min(65536, self.tile_budget() // max(1, self.source.shape[1] * 32)))
         for start in range(0, rows.numel(), block):
             rr, cc = rows[start:start + block].long(), cols[start:start + block].long()
             x, y = self.source[rr].to(self.dtype), self.target[cc].to(self.dtype)

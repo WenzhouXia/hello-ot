@@ -172,7 +172,7 @@ def _leaf(cost, a, b, level_index, transfers):
     n, m = len(a), len(b)
     matrix = np.empty((n, m), dtype=np.float64)
     q = min(128, n)
-    block = max(1, min(m, cost.workspace_bytes // max(1, q * cost.source.shape[1] * 24)))
+    block = max(1, min(m, cost.tile_budget() // max(1, q * cost.source.shape[1] * 24)))
     for i in range(0, n, q):
         for j in range(0, m, block):
             tile = cost.tile(i, j, q, block)
@@ -266,11 +266,7 @@ def solve(problem, config):
         activated = config.cost_perturbation == "on"
         phase = "perturbed" if activated else "original"
         with reordered(x, y, source_perm, target_perm, transfers, config.consume_input_features) as (sx, ty):
-            free_bytes, _ = torch.cuda.mem_get_info(device)
-            workspace = int(min(config.fused_scan_memory_floor_mib * 1024**2, free_bytes // 8, 128 * 1024**2))
-            if workspace < 1024**2:
-                raise torch.cuda.OutOfMemoryError("Insufficient memory for GPU HELLO scan workspace")
-            original = Cost(sx, ty, problem.cost_type, offsets(sx), offsets(ty), si, ti, workspace_bytes=workspace)
+            original = Cost(sx, ty, problem.cost_type, offsets(sx), offsets(ty), si, ti)
             current = original
             if activated:
                 current, perturbation_metadata = _perturb(original, config, source_perm, target_perm, transfers)

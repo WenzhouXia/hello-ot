@@ -3,7 +3,6 @@ CN: 普通维度共用的扫描分块规划；只按工作量、布局和空间�
 EN: Shared scan tiling for ordinary dimensions, based only on workload, layout and workspace.
 """
 from __future__ import annotations
-import math
 import threading
 import time
 from typing import Any, Dict, List, Tuple
@@ -23,7 +22,7 @@ class WorkspaceBudgetCache:
         self._entries={}
         self._lock=threading.RLock()
 
-    def get(self, device, allocated, query, *, now=None):
+    def get(self, device, allocated, query, *, now=None, output_bytes=0):
         """
         CN: 分配减少时不提前上调预算，避免把未重新采样的显存当作新增余量。
         EN: Do not raise budgets early when allocations shrink, avoiding unsampled additional headroom.
@@ -33,10 +32,34 @@ class WorkspaceBudgetCache:
             entry=self._entries.get(device)
             if entry is not None and now-entry[0]<self.refresh_seconds:
                 reusable=entry[1]-max(0,allocated-entry[2])
-                if reusable>0:return min(1024*2**20,reusable//4)
+                if reusable > 0 and (not output_bytes or reusable > output_bytes + self._reserve(reusable)):
+                    return self._limit(reusable, output_bytes)
             reusable=int(query())
             self._entries[device]=(now,reusable,allocated)
-            return min(1024*2**20,max(0,reusable)//4)
+            return self._limit(reusable, output_bytes)
+
+    @staticmethod
+    def _reserve(reusable):
+        """
+        CN: 保留设备余量以应对扫描外的分配。
+        EN: Leave headroom for allocations outside the scan.
+        """
+        return max(512*2**20, reusable//20)
+
+    @staticmethod
+    def _limit(reusable, output_bytes):
+        """
+        CN: 常驻输入已占用设备容量，必要输出只扣设备余量，不扣工作区上限。
+        EN: Inputs are resident. Charge required outputs to device capacity only.
+        """
+        budget = min(1024*2**20, max(0, reusable)//4)
+        if not output_bytes:
+            return budget
+        remaining = reusable - output_bytes - WorkspaceBudgetCache._reserve(reusable)
+        if remaining <= 0:
+            import torch
+            raise torch.cuda.OutOfMemoryError("Insufficient GPU capacity for scan outputs and reserve")
+        return min(budget, remaining)
 
     def invalidate(self, device):
         """
@@ -57,7 +80,9 @@ def scan_workspace_bytes(q, n, k, *, pricing, matrix_bytes, copy_x_bytes=0, copy
     wanted = max(1, (target_blocks + (q + rows - 1)//rows - 1)//((q + rows - 1)//rows))
     db_tile = max(1024 if k <= 2 else columns, ((n+wanted-1)//wanted+columns-1)//columns*columns)
     splits = (n+db_tile-1)//db_tile
-    per_pair = matrix_bytes + (16*min(k,rows)/rows if pricing and not (matrix and k<=8) else 0)
+    # CN: 矩阵选边直接更新输出队列，只有直接距离路径需要另计局部列候选。
+    # EN: Matrix selection updates output queues directly. Only direct distances need partial columns.
+    per_pair = matrix_bytes + (16*min(k,rows)/rows if pricing and not matrix else 0)
     return int((q+rows)*n*per_pair+(q+n)*(k*96+32)+(splits-1)*q*k*16+q*copy_x_bytes+n*copy_y_bytes+2**20)
 
 
@@ -69,7 +94,10 @@ def select_scan_tile(q, n, k, *, workspace_bytes, pricing, matrix_bytes, copy_x_
     """
     if min(q,n,workspace_bytes) <= 0:
         raise ValueError('scan sizes and workspace must be positive')
-    qmax,nmax = tile_limits or (8192,65536)
+    # CN: 小 k 列归约偏好宽块，warp 队列在两个方向复用方块。
+    # EN: Small-k column reductions prefer wide tiles. Warp queues reuse square tiles on both axes.
+    width = 65536 if pricing and k <= 4 else 8192
+    qmax,nmax = tile_limits or (8192, width)
     qmax,nmax = min(q,qmax),min(n,nmax)
     def candidates(limit):
         """
@@ -79,6 +107,8 @@ def select_scan_tile(q, n, k, *, workspace_bytes, pricing, matrix_bytes, copy_x_
         return sorted({limit,*(1<<b for b in range(limit.bit_length()) if 1<<b < limit)},reverse=True)
     for nt in candidates(nmax):
         for qt in candidates(qmax):
+            if tile_limits is None and nt > 8192 and qt < min(qmax, 1024):
+                break
             size = scan_workspace_bytes(qt,nt,k,pricing=pricing,matrix_bytes=matrix_bytes,
                 copy_x_bytes=copy_x_bytes,copy_y_bytes=copy_y_bytes,target_blocks=target_blocks)
             if size <= workspace_bytes:
@@ -107,14 +137,15 @@ def streamed_memory_estimate_mib(
     resident_mib = float(n_resident) * (float(d * feature_itemsize) + 2.0 * 8.0) / mib
     stream_chunk_mib = float(stream_chunk_eff) * (float(d * feature_itemsize) + 2.0 * 8.0) / mib
     score_tile_mib = float(query_tile_eff) * float(db_tile_eff) * float(feature_itemsize) / mib
-    partial_resident_mib = float(math.ceil(float(stream_chunk_eff) / float(query_tile_eff))) * float(n_resident) * float(topk) * 8.0 / mib
-    final_outputs_mib = float(n_resident + stream_chunk_eff) * float(topk) * 8.0 / mib
-    est_peak_mib = resident_mib + stream_chunk_mib + score_tile_mib + partial_resident_mib + final_outputs_mib
+    scratch = scan_workspace_bytes(query_tile_eff, db_tile_eff, topk, pricing=True,
+                                   matrix_bytes=feature_itemsize) / mib
+    final_outputs_mib = (n_resident + stream_chunk_eff) * topk * 16 / mib
+    est_peak_mib = resident_mib + stream_chunk_mib + final_outputs_mib + scratch
     return {
         "resident_feature_mib": float(resident_mib),
         "stream_chunk_mib": float(stream_chunk_mib),
         "score_tile_mib": float(score_tile_mib),
-        "partial_resident_mib": float(partial_resident_mib),
+        "scan_workspace_mib": scratch,
         "final_outputs_mib": float(final_outputs_mib),
         "est_peak_mib": float(est_peak_mib),
     }
@@ -130,6 +161,7 @@ def select_streamed_tiles(
     resident_multiplier: float,
     max_budget_mib: float,
     feature_itemsize: int = 4,
+    preferred_tile: tuple[int, int] | None = None,
 ) -> Dict[str, Any]:
     """
     CN: 流式入口一次性选择上传批次及扫描块，沿用统一预算和排序规则。
@@ -173,11 +205,6 @@ def select_streamed_tiles(
                     db_tile=int(db_tile),
                     feature_itemsize=int(feature_itemsize),
                 )
-                # CN: 新执行器的候选/合并空间在外层一起计入，避免执行层再次拆块。
-                # EN: Budget new candidate and merge scratch jointly here, avoiding retiling in the executor.
-                scratch=scan_workspace_bytes(query_tile,db_tile,topk,pricing=True,matrix_bytes=feature_itemsize)/2**20
-                mem['scan_workspace_mib']=scratch
-                mem['est_peak_mib']=mem['resident_feature_mib']+mem['stream_chunk_mib']+2*mem['final_outputs_mib']+scratch
                 row: Dict[str, Any] = {
                     "source_chunk": int(stream_chunk),
                     "query_tile": int(query_tile),
@@ -195,6 +222,12 @@ def select_streamed_tiles(
             f"minimum estimated peak is {minimum_peak:.1f} MiB, budget is {target_budget_mib:.1f} MiB."
         )
     pool = preferred
+    if preferred_tile is not None:
+        # CN: 只在候选符合现有显存预算时采用设备专用的块形状。
+        # EN: Honor a device-specific tile only when it fits the existing memory budget.
+        for row in pool:
+            if (row["query_tile"], row["db_tile"]) == preferred_tile and row["source_chunk"] == row["query_tile"]:
+                return row
 
     def _rank(row: Dict[str, Any]) -> Tuple[float, int, int, int]:
         """

@@ -33,16 +33,21 @@ def main():
         if not any(device.platform == "gpu" for device in jax.devices()):
             raise SystemExit("--with-ott requires working GPU JAX; check CUDA library paths.")
     root = Path(__file__).resolve().parents[1]
+    if not (root / "pyproject.toml").is_file():
+        root = root.parents[1]
+    suite = root / "tests/hello_ot/public"
+    if not suite.is_dir():
+        suite = root / "tests"
     tests = [
-        "tests/hello_cost_perturbation_test.py",
-        "tests/hello_gpu_resident_test.py",
-        "tests/hello_ot_variants_test.py",
+        suite / "hello_cost_perturbation_test.py",
+        suite / "hello_gpu_resident_test.py",
+        suite / "hello_ot_variants_test.py",
     ]
     if args.extended:
         fixture = root / "tests/fixtures/variants_baseline_32k.npz"
         if not fixture.is_file():
             raise SystemExit(f"Missing required fixture: {fixture}")
-        tests.append("tests/variants_numerical_equivalence_test.py")
+        tests.append(suite / "variants_numerical_equivalence_test.py")
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     command = [sys.executable, "-m", "pytest", "-q", *tests, f"--junitxml={output}"]

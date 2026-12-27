@@ -10,6 +10,14 @@ from .dual_atoms import DualAtomMixture
 from .objective import compute_translated_dual_state
 
 
+class CorrectionIterationLimit(RuntimeError):
+    """
+    CN: 系数优化耗尽声明的迭代预算，不代表程序错误或已收敛。
+    EN: Coefficient optimization exhausted its declared budget, indicating neither a program error nor convergence.
+    """
+    iteration_limit_reached = True
+
+
 def _normalized_weight_objective(
     variables: np.ndarray,
     objective: Callable[[np.ndarray], Tuple[float, np.ndarray]],
@@ -255,6 +263,8 @@ def fully_correct_atom_weights(
     f_init = objective_and_gradient(initial_weights)[0]
     f_curr = objective_and_gradient(candidate)[0] if valid else float("inf")
     if not bool(opt_result.success):
+        if getattr(opt_result, 'status', None) == 1 and 'ITERATIONS REACHED LIMIT' in str(opt_result.message):
+            raise CorrectionIterationLimit(f'L-BFGS-B coefficient solve reached iteration limit: {opt_result.message}')
         raise RuntimeError(f'L-BFGS-B coefficient solve failed: {opt_result.message}')
     if not valid or not np.isfinite(f_curr) or f_curr > f_init + 1e-12*max(1., abs(f_init)):
         raise RuntimeError('L-BFGS-B returned invalid or worsening simplex weights')

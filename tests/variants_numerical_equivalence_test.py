@@ -8,7 +8,7 @@ import torch
 
 import hello_ot
 
-FIXTURE_PATH = Path(__file__).parent / "fixtures" / "variants_baseline_32k.npz"
+FIXTURE_PATH = next(p for p in Path(__file__).resolve().parents if p.name == "tests") / "fixtures" / "variants_baseline_32k.npz"
 
 
 @pytest.fixture(scope="module")

@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 
 
-PACKAGE_ROOT = Path(__file__).parents[1] / "src" / "hello_ot"
+PACKAGE_ROOT = next(p for p in Path(__file__).resolve().parents if p.name == "tests").parent / "src" / "hello_ot"
 
 
 def test_hello_ot_does_not_import_internal_repository_package() -> None:

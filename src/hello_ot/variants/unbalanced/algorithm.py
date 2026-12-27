@@ -251,12 +251,14 @@ def solve_unbalanced(
         )
         initial_gap = fw_gap
         retried = False
+        refinement_attempts = 0
         if not np.isfinite(fw_gap):
             raise FloatingPointError('Nonfinite UOT FW directional gap')
-        if fw_gap < -1e-10:
+        while fw_gap < -1e-10 and refinement_attempts < 4:
             retried = True
-            retry_cfg = replace(cfg, lp_tolerance=cfg.lp_tolerance/10,
-                                dual_feasibility_tolerance=cfg.dual_feasibility_tolerance/10)
+            refinement_attempts += 1
+            retry_cfg = replace(cfg, lp_tolerance=cfg.lp_tolerance/10**refinement_attempts,
+                                dual_feasibility_tolerance=cfg.dual_feasibility_tolerance/10**refinement_attempts)
             subproblem = solve_bilinear_subproblem(
                 source_points=source_factors, target_points=target_factors,
                 source_offset=source_offset, target_offset=target_offset,
@@ -266,12 +268,15 @@ def solve_unbalanced(
                                                   subproblem.hello_result.solution.target_dual)
             fw_gap = float(np.dot(state['source_gradient'], atom_src-state['source_potential'])
                            + np.dot(state['target_gradient'], atom_tgt-state['target_potential']))
-            if not np.isfinite(fw_gap) or fw_gap < -1e-10:
+            if not np.isfinite(fw_gap):
                 raise RuntimeError(f'Invalid FW oracle after refinement: initial_gap={initial_gap:.3e}, retry_gap={fw_gap:.3e}')
+        if fw_gap < -1e-10:
+            raise RuntimeError(f'Invalid FW oracle after refinement: initial_gap={initial_gap:.3e}, retry_gap={fw_gap:.3e}')
         backend_warm_start = subproblem.state
         previous_marginals = (state['source_normalized'].copy(), state['target_normalized'].copy())
         oracle_audit.append(dict(iteration=outer_iter+1, warm_start_used=eligible,
                                  marginal_tv_change=marginal_change, retried=retried,
+                                 refinement_attempts=refinement_attempts,
                                  initial_fw_gap=initial_gap, fw_gap=fw_gap))
 
         # CN: 评估当前子问题的 primal certificate

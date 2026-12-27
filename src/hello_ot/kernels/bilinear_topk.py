@@ -6,6 +6,7 @@ from hello_ot.kernels.scan_planner import (
 )
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
@@ -24,6 +25,45 @@ _EXT_LOAD_ERROR: str | None = None
 
 
 @dataclass
+class ColumnTopTwo:
+    """
+    CN: 同一层上次 pricing 的每列前两名有符号分数与第一名行号。
+    EN: Signed top-two scores and the winning source per column from the preceding scan.
+    """
+    scores: torch.Tensor
+    winner: torch.Tensor
+
+    @classmethod
+    def allocate(cls, columns, device):
+        return cls(
+            torch.empty((columns, 2), dtype=torch.float64, device=device),
+            torch.empty(columns, dtype=torch.int32, device=device),
+        )
+
+    def contracts(self, old_f, old_g, f, g, threshold, scale):
+        """
+        CN: 旧第一名逐点更新，其余源点使用旧第二名上界。
+        EN: Update the old winner exactly and bound other sources by the runner-up.
+        """
+        delta = f - old_f
+        maximum = delta.amax()
+        bounds = []
+        for start in range(0, g.numel(), 65536):
+            part = slice(start, start + 65536)
+            scores = self.scores[part]
+            winner = scores[:, 0] + delta[self.winner[part].long()]
+            others = scores[:, 1] + maximum
+            bounds.append((torch.maximum(winner, others) + (g[part] - old_g[part])).amax())
+        magnitude = torch.stack([v.abs().amax() for v in (f, old_f, g, old_g)]).amax()
+        guard = 64 * torch.finfo(torch.float64).eps * (1 + magnitude + scale)
+        return bool(torch.stack(bounds).amax() + guard <= threshold)
+
+    def store(self, part, scores, indices):
+        self.scores[part].copy_(scores[:, :2])
+        self.winner[part].copy_(indices[:, 0])
+
+
+@dataclass
 class LowrankBidirScanResult:
     """
     CN: raw bidirectional lowrank scan 的结果。
@@ -31,9 +71,10 @@ class LowrankBidirScanResult:
     """
 
     dual_feasibility: float
-    rows: np.ndarray
-    cols: np.ndarray
+    rows: np.ndarray | torch.Tensor
+    cols: np.ndarray | torch.Tensor
     diagnostics: Dict[str, Any]
+    column_top_two: ColumnTopTwo | None = None
 
 
 def _load_extension() -> Any:
@@ -145,8 +186,9 @@ def _to_device_2d(array: Any, device: torch.device, *, dtype: torch.dtype) -> to
 
 def _merge_topk(old_vals: torch.Tensor, old_idx: torch.Tensor, new_vals: torch.Tensor, new_idx: torch.Tensor, *, topk: int) -> Tuple[torch.Tensor, torch.Tensor]:
     vals = torch.cat([old_vals, new_vals], dim=1)
-    idx = torch.cat([old_idx, new_idx], dim=1)
     merged_vals, order = torch.topk(vals, int(topk), dim=1, largest=True, sorted=True)
+    del vals
+    idx = torch.cat([old_idx, new_idx], dim=1)
     merged_idx = torch.gather(idx, 1, order)
     return merged_vals.contiguous(), merged_idx.contiguous()
 
@@ -168,10 +210,9 @@ def _flatten_positive_query_candidates(
     query_offset: int,
     query_is_source: bool,
     theta: float,
-) -> Tuple[np.ndarray, np.ndarray]:
+    on_device: bool = False,
+):
     mask = (vals > float(theta)) & (idx >= 0)
-    if not bool(mask.any().item()):
-        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
     query_local = torch.nonzero(mask, as_tuple=False)[:, 0].to(torch.int64) + int(query_offset)
     match = idx[mask].to(torch.int64)
     if bool(query_is_source):
@@ -180,28 +221,9 @@ def _flatten_positive_query_candidates(
     else:
         rows_t = match
         cols_t = query_local
-    return rows_t.detach().cpu().numpy().astype(np.int64, copy=False), cols_t.detach().cpu().numpy().astype(np.int64, copy=False)
-
-
-def _flatten_positive_resident_candidates(
-    vals: torch.Tensor,
-    idx: torch.Tensor,
-    *,
-    resident_is_source: bool,
-    theta: float,
-) -> Tuple[np.ndarray, np.ndarray]:
-    mask = (vals > float(theta)) & (idx >= 0)
-    if not bool(mask.any().item()):
-        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-    resident = torch.nonzero(mask, as_tuple=False)[:, 0].to(torch.int64)
-    match = idx[mask].to(torch.int64)
-    if bool(resident_is_source):
-        rows_t = resident
-        cols_t = match
-    else:
-        rows_t = match
-        cols_t = resident
-    return rows_t.detach().cpu().numpy().astype(np.int64, copy=False), cols_t.detach().cpu().numpy().astype(np.int64, copy=False)
+    if on_device:
+        return rows_t, cols_t
+    return rows_t.cpu().numpy(), cols_t.cpu().numpy()
 
 
 def raw_lowrank_bidir_feasibility_pricing_scan(
@@ -223,6 +245,10 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
     collect_linf_diagnostics: bool = False,
     dot_scale: float = 1.0,
     compute_precision: str = "fp32",
+    retain_column_top_two: bool = False,
+    _resident_side: str | None = None,
+    _stream_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+    _preferred_tile: tuple[int, int] | None = None,
 ) -> LowrankBidirScanResult:
     """
     CN: 执行 raw lowrank 双向 top-k scan，同时计算 dual feasibility。
@@ -231,7 +257,9 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
     # CN: 校验 top-k/CUDA/extension，并确定本次 scan 使用的 GPU。
     # EN: Validate top-k/CUDA/extension availability and choose the GPU for this scan.
     k = _parse_supported_topk(int(topk))
-    kernel_k = custom_topk_bucket(k, score_family="inner_product")
+    query_depth = k if _stream_topk is None else _stream_topk[0].shape[1]
+    depth = max(query_depth, 2 if retain_column_top_two else k)
+    kernel_k = custom_topk_bucket(depth, score_family="inner_product")
     if not torch.cuda.is_available():
         raise RuntimeError("fused lowrank feasibility pricing requires CUDA")
     ext = _load_extension()
@@ -252,6 +280,7 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
         raise ValueError("source and target feature dimensions must match")
 
     with nullcontext() as memory_span:
+        summary = ColumnTopTwo.allocate(n_target, device) if retain_column_top_two else None
         available_bytes, driver_free_bytes, reclaimable_cache_bytes = reusable_cuda_memory_bytes(device)
         memory_plan = plan_resident_side(
             source_count=int(n_source),
@@ -261,10 +290,13 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
             available_bytes=int(available_bytes),
             driver_free_bytes=int(driver_free_bytes),
             reclaimable_cache_bytes=int(reclaimable_cache_bytes),
+            preferred_resident_side=_resident_side,
         )
         # CN: planner 选择能完整常驻的一侧，另一侧流式上传。
         # EN: The planner selects one side that fully fits and streams the other side.
         resident_is_source = memory_plan.resident_side == "source"
+        if _resident_side is not None and memory_plan.resident_side != _resident_side:
+            raise RuntimeError("pricing shard does not fit its selected GPU")
         if resident_is_source:
             resident_feat = _to_device_2d(source_feat, device, dtype=feature_dtype)
             resident_cost = _to_device_1d(source_cost, device)
@@ -293,6 +325,7 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
             resident_multiplier=float(resident_multiplier),
             max_budget_mib=float(memory_plan.usable_bytes) / float(1024 * 1024),
             feature_itemsize=int(feature_itemsize),
+            preferred_tile=_preferred_tile,
         )
         source_chunk = int(tile["source_chunk"])
         query_tile = int(tile["query_tile"])
@@ -308,9 +341,9 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
             _empty_cpu_staging((staging_rows,), dtype=torch.float64)
             for _ in range(2)
         ]
-        dual_staging = [
-            _empty_cpu_staging((staging_rows,), dtype=torch.float64)
-            for _ in range(2)
+        device_potential = torch.is_tensor(stream_dual_source) and stream_dual_source.is_cuda
+        dual_staging = [] if device_potential else [
+            _empty_cpu_staging((staging_rows,), dtype=torch.float64) for _ in range(2)
         ]
         staging_events: list[torch.cuda.Event | None] = [None, None]
         # CN: 选择 CUDA extension 内部的列归约 kernel 变体；auto 会按 top-k 选择。
@@ -325,8 +358,10 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
         # CN: 初始化 resident 侧常驻 buffer 和累计统计量；这些 tensor 贯穿整个 scan 生命周期。
         # EN: Initialize resident-side persistent buffers and accumulated statistics; these tensors live for the full scan.
         resident_bias = (resident_dual - resident_cost).contiguous()
-        resident_vals = torch.full((n_resident, int(k)), -torch.inf, dtype=torch.float64, device=device)
-        resident_idx = torch.full((n_resident, int(k)), -1, dtype=torch.int64, device=device)
+        carry = kernel_k >= 8
+        resident_depth = kernel_k if carry else (depth if retain_column_top_two and not resident_is_source else k)
+        resident_vals = torch.full((n_resident, resident_depth), -torch.inf, dtype=torch.float64, device=device)
+        resident_idx = torch.full((n_resident, resident_depth), -1, dtype=torch.int64, device=device)
         total_stats = torch.zeros((4,), dtype=torch.float64, device=device)
         rows_parts: List[np.ndarray] = []
         cols_parts: List[np.ndarray] = []
@@ -352,67 +387,52 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
                 end=int(end),
                 staging=cost_staging[staging_slot],
             )
-            query_dual_cpu = _copy_cpu_slice_to_staging(
-                stream_dual_source,
-                start=int(start),
-                end=int(end),
-                staging=dual_staging[staging_slot],
-            )
+            if device_potential:
+                dual_chunk = stream_dual_source[start:end]
+            else:
+                dual_chunk = _copy_cpu_slice_to_staging(
+                    stream_dual_source, start=start, end=end, staging=dual_staging[staging_slot],
+                )
             # CN: 当前 chunk 的 feature/cost/dual 会临时驻留 GPU，是该循环内主要的 PyTorch 分配之一。
             # EN: The current chunk's feature/cost/dual temporarily live on GPU and are one main PyTorch allocation in this loop.
             query_feat = query_feat_cpu.to(device=device, dtype=feature_dtype, non_blocking=True).contiguous()
             query_cost = query_cost_cpu.to(device=device, dtype=torch.float64, non_blocking=True).contiguous()
-            query_dual = query_dual_cpu.to(device=device, dtype=torch.float64, non_blocking=True).contiguous()
+            query_dual = dual_chunk.to(device=device, dtype=torch.float64, non_blocking=True).contiguous()
             copy_complete = torch.cuda.Event()
             copy_complete.record(torch.cuda.current_stream(device))
             staging_events[staging_slot] = copy_complete
             query_bias = (query_dual - query_cost).contiguous()
+            inputs = query_feat, resident_feat, query_cost, resident_cost, query_bias, resident_bias
             q_vals, q_idx, r_vals, r_idx, stats, _phase_ms = ext.fused_bidir_topk_stats_raw(
-                query_feat,
-                resident_feat,
-                query_cost,
-                resident_cost,
-                query_bias,
-                resident_bias,
-                int(query_tile),
-                int(db_tile),
-                int(col_reduce_tile),
-                int(kernel_k),
-                True,
-                bool(collect_linf_diagnostics),
-                False,
-                int(col_kernel_id),
-                float(dot_scale),
+                *inputs, query_tile, db_tile, col_reduce_tile, kernel_k, True,
+                collect_linf_diagnostics, False, col_kernel_id, dot_scale,
+                column_state=(resident_vals, resident_idx, start) if carry else None,
             )
             # CN: query 侧 top-k 立即筛出正 dual-score 候选边并转回 CPU 保存。
             # EN: Query-side top-k candidates are filtered for positive dual score and copied back to CPU immediately.
-            q_vals = q_vals[:, : int(k)].contiguous()
-            q_idx = q_idx[:, : int(k)].contiguous()
-            r_vals = r_vals[:, : int(k)].contiguous()
-            r_idx = r_idx[:, : int(k)].contiguous()
-            q_rows, q_cols = _flatten_positive_query_candidates(
-                q_vals,
-                q_idx,
-                query_offset=int(start),
-                query_is_source=not bool(resident_is_source),
-                theta=float(theta),
-            )
-            max_violation = max(
-                max_violation,
-                float(torch.max(q_vals).item()),
-            )
-            if q_rows.size > 0:
-                rows_parts.append(q_rows)
-                cols_parts.append(q_cols)
-            # CN: resident 侧需要跨所有 stream chunk 合并 top-k，因此 resident_vals/resident_idx 持续更新到循环结束。
-            # EN: The resident side must merge top-k across all stream chunks, so resident_vals/resident_idx persist until the loop ends.
-            resident_vals, resident_idx = _merge_topk(
-                resident_vals,
-                resident_idx,
-                r_vals,
-                r_idx.to(torch.int64) + int(start),
-                topk=int(k),
-            )
+            if summary is not None and resident_is_source:
+                summary.store(slice(start, end), q_vals, q_idx)
+            q_vals = q_vals[:, :query_depth].contiguous()
+            q_idx = q_idx[:, :query_depth].contiguous()
+            if _stream_topk is None:
+                q_rows, q_cols = _flatten_positive_query_candidates(
+                    q_vals, q_idx, query_offset=int(start),
+                    query_is_source=not bool(resident_is_source), theta=float(theta),
+                )
+                max_violation = max(max_violation, float(torch.max(q_vals).item()))
+                if q_rows.size > 0:
+                    rows_parts.append(q_rows)
+                    cols_parts.append(q_cols)
+            else:
+                _stream_topk[0][start:end].copy_(q_vals)
+                _stream_topk[1][start:end].copy_(q_idx)
+            # CN: warp 队列已原地更新全局列候选，小 k 才需单独合并。
+            # EN: Warp selection already updated global columns. Only small k needs a merge.
+            if not carry:
+                resident_vals, resident_idx = _merge_topk(
+                    resident_vals, resident_idx, r_vals[:, :resident_depth].contiguous(),
+                    r_idx[:, :resident_depth].to(torch.int64) + int(start), topk=resident_depth,
+                )
             stats64 = stats.to(torch.float64)
             total_stats[:3].add_(stats64[:3])
             if bool(collect_linf_diagnostics):
@@ -420,13 +440,13 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
 
         # CN: 所有 stream chunk 扫描完成后，再从 resident 侧累计 top-k 中抽取正候选边。
         # EN: After all stream chunks are scanned, extract positive candidates from the accumulated resident-side top-k.
-        r_rows, r_cols = _flatten_positive_resident_candidates(
-            resident_vals,
-            resident_idx,
-            resident_is_source=bool(resident_is_source),
-            theta=float(theta),
+        if summary is not None and not resident_is_source:
+            summary.store(slice(None), resident_vals, resident_idx)
+        r_rows, r_cols = _flatten_positive_query_candidates(
+            resident_vals[:, :k], resident_idx[:, :k], query_is_source=resident_is_source,
+            query_offset=0, theta=theta, on_device=_stream_topk is not None,
         )
-        if r_rows.size > 0:
+        if len(r_rows) > 0:
             rows_parts.append(r_rows)
             cols_parts.append(r_cols)
 
@@ -440,7 +460,9 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
         dual_feas = math.sqrt(max(num_sq, 0.0)) / (1.0 + math.sqrt(max(den_sq, 0.0)))
         # CN: 合并 query/resident 两侧候选边；没有候选时返回空 int64 数组以保持下游类型稳定。
         # EN: Merge query/resident candidate edges; return empty int64 arrays when no candidates exist to keep downstream types stable.
-        if rows_parts:
+        if _stream_topk is not None:
+            rows, cols = r_rows, r_cols
+        elif rows_parts:
             rows = np.concatenate(rows_parts).astype(np.int64, copy=False)
             cols = np.concatenate(cols_parts).astype(np.int64, copy=False)
         else:
@@ -459,7 +481,7 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
             "dual_feasibility_max_violation": float(max(max_violation, 0.0)),
             "dual_feasibility_source": "early_fused_lowrank_bidir_scan",
             "fused_scan_time": float(elapsed),
-            "fused_scan_candidate_count": int(rows.size),
+            "fused_scan_candidate_count": len(rows),
             "fused_scan_resident_side": "source" if resident_is_source else "target",
             "fused_scan_resident_bytes": int(memory_plan.resident_bytes),
             "fused_scan_n_source": int(n_source),
@@ -474,7 +496,7 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
             "host_staging_buffer_count": 2,
             "host_staging_pinned": bool(all(buffer.is_pinned() for buffer in feature_staging)),
             "host_staging_bytes": int(
-                2 * int(staging_rows) * (int(d) * int(feature_itemsize) + 2 * 8)
+                2 * int(staging_rows) * (int(d) * int(feature_itemsize) + (1 if device_potential else 2) * 8)
             ),
             "cost_compute_precision": str(compute_precision),
         }
@@ -493,5 +515,136 @@ def raw_lowrank_bidir_feasibility_pricing_scan(
             dual_feasibility=float(dual_feas),
             rows=rows,
             cols=cols,
-            diagnostics=diagnostics,
+            diagnostics=diagnostics, column_top_two=summary,
         )
+
+
+def sharded_lowrank_bidir_feasibility_pricing_scan(
+    source_feat, target_feat, source_cost, target_cost, source_dual, target_dual,
+    *, gpu_ids: tuple[int, ...], topk: int, theta: float = 0.0,
+    memory_floor_mib: float = 768.0, collect_linf_diagnostics: bool = False,
+    dot_scale: float = 1.0, compute_precision: str = "fp32", device_output: bool = False, retain_column_top_two: bool = False,
+) -> LowrankBidirScanResult:
+    """
+    CN: 切分常驻侧，复用单卡流式 scan，并合并被切分搜索空间的 top-k 与证书。
+    EN: Shard the resident side, reuse the streaming scan, and merge top-k and certificates across search partitions.
+    """
+    count = len(gpu_ids)
+    if count < 2 or len(set(gpu_ids)) != count:
+        raise ValueError("sharded pricing requires distinct CUDA devices")
+    started = time.perf_counter()
+    k = _parse_supported_topk(topk)
+    depth = max(k, 2) if retain_column_top_two else k
+    bucket = custom_topk_bucket(depth, score_family="inner_product")
+    n_source, n_target = len(source_feat), len(target_feat)
+    devices = tuple(torch.device("cuda", index) for index in gpu_ids)
+    available, driver_free, reclaimable = min(reusable_cuda_memory_bytes(device) for device in devices)
+    plan = plan_resident_side(
+        source_count=(n_source + count - 1) // count, target_count=(n_target + count - 1) // count,
+        feature_dim=source_feat.shape[1] * (2 if compute_precision == "fp64" else 1),
+        topk_bucket=bucket, available_bytes=available, driver_free_bytes=driver_free,
+        reclaimable_cache_bytes=reclaimable,
+    )
+    resident_is_source = plan.resident_side == "source"
+    n_resident, n_stream = (n_source, n_target) if resident_is_source else (n_target, n_source)
+    if n_resident < count:
+        raise ValueError("sharded pricing requires at least one resident point per device")
+    preferred_tile = None
+    resident_rows_per_gpu = (n_resident + count - 1) // count
+    if (count in (2, 4, 8) and compute_precision == "fp64" and n_stream >= 1_048_576
+            and 65_536 <= resident_rows_per_gpu <= max(262_144, 1_048_576 // count)
+            and all("A100" in torch.cuda.get_device_name(device) for device in devices)):
+        # CN: A100 的百万点多卡实验统一使用同一优先分块。
+        # EN: Use the same preferred tile across A100 million-point multi-GPU runs.
+        preferred_tile = (2048, 16384)
+    # CN: 各分片直接读取设备上的势；只有点云和静态 offset 使用 host staging。
+    # EN: Read CUDA potentials directly across shards; stage host geometry and offsets separately.
+    local_duals = [(torch.as_tensor(source_dual).to(gpu), torch.as_tensor(target_dual).to(gpu))
+                   for gpu in devices]
+
+    def scan(rank):
+        source_dual, target_dual = local_duals[rank]
+        start, end = n_resident * rank // count, n_resident * (rank + 1) // count
+        part = slice(start, end)
+        stream_depth = depth if resident_is_source else k
+        stream_topk = (torch.empty((n_stream, stream_depth), dtype=torch.float64, device=devices[rank]),
+                       torch.empty((n_stream, stream_depth), dtype=torch.int64, device=devices[rank]))
+        if resident_is_source:
+            pieces = source_feat[part], target_feat, source_cost[part], target_cost, source_dual[part], target_dual
+        else:
+            pieces = source_feat, target_feat[part], source_cost, target_cost[part], source_dual, target_dual[part]
+        with torch.cuda.device(devices[rank]):
+            result = raw_lowrank_bidir_feasibility_pricing_scan(
+                *pieces, gpu_id=gpu_ids[rank], topk=k, theta=theta, memory_floor_mib=memory_floor_mib,
+                collect_linf_diagnostics=collect_linf_diagnostics, dot_scale=dot_scale,
+                compute_precision=compute_precision, _resident_side=plan.resident_side, _stream_topk=stream_topk,
+                retain_column_top_two=retain_column_top_two and not resident_is_source,
+                _preferred_tile=preferred_tile,
+            )
+        values, indices = stream_topk
+        if start:
+            invalid = indices < 0
+            indices.add_(start).masked_fill_(invalid, -1)
+        return result, values, indices, start
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        shards = tuple(pool.map(scan, range(count)))
+    scanned_at = time.perf_counter()
+    rows_parts, cols_parts = [], []
+    for result, _, _, start in shards:
+        rows_parts.append((result.rows + start if resident_is_source else result.rows).to(devices[0]))
+        cols_parts.append((result.cols if resident_is_source else result.cols + start).to(devices[0]))
+    summary = ColumnTopTwo.allocate(n_target, devices[0]) if retain_column_top_two else None
+    if summary is not None and not resident_is_source:
+        for result, _, _, offset in shards:
+            local = result.column_top_two
+            part = slice(offset, offset + len(local.winner))
+            summary.scores[part].copy_(local.scores)
+            summary.winner[part].copy_(local.winner)
+            result.column_top_two = None
+    max_violation = 0.0
+    # CN: 每个流式点的 top-k 只需合并各卡提供的同一点的候选。
+    # EN: Merge a streamed point's candidates only with candidates for that point from the other devices.
+    for start in range(0, n_stream, 65536):
+        part = slice(start, start + 65536)
+        values = torch.cat([shard[1][part].to(devices[0]) for shard in shards], dim=1)
+        indices = torch.cat([shard[2][part].to(devices[0]) for shard in shards], dim=1)
+        ordered = torch.argsort(values, dim=1, descending=True, stable=True)[:, :depth]
+        selected_values, selected_ids = values.gather(1, ordered), indices.gather(1, ordered)
+        if summary is not None and resident_is_source:
+            summary.store(part, selected_values, selected_ids)
+        selected_values, selected_ids = selected_values[:, :k], selected_ids[:, :k]
+        max_violation = max(max_violation, float(selected_values.max()))
+        rows, cols = _flatten_positive_query_candidates(
+            selected_values, selected_ids, query_offset=start, query_is_source=not resident_is_source,
+            theta=theta, on_device=True,
+        )
+        rows_parts.append(rows)
+        cols_parts.append(cols)
+    measures = [shard[0].diagnostics for shard in shards]
+    numerator = math.fsum(item["dual_feasibility_num_sq"] for item in measures)
+    denominator = math.fsum(item["dual_feasibility_den_sq"] for item in measures)
+    dual_feas = math.sqrt(numerator) / (1 + math.sqrt(denominator))
+    finished = time.perf_counter()
+    diagnostics = {
+        "dual_feasibility": dual_feas,
+        "dual_feasibility_num_sq": numerator,
+        "dual_feasibility_den_sq": denominator,
+        "dual_feasibility_positive_count": sum(item["dual_feasibility_positive_count"] for item in measures),
+        "dual_feasibility_max_violation": max_violation,
+        "dual_feasibility_source": "sharded_fused_lowrank_bidir_scan",
+        "fused_scan_time": finished - started,
+        "fused_scan_merge_time": finished - scanned_at,
+        "fused_scan_resident_side": plan.resident_side,
+        "fused_scan_shards": measures,
+        "cost_compute_precision": compute_precision,
+        "pairwise_passes": 1,
+    }
+    if collect_linf_diagnostics:
+        cost_linf = max(item["dual_feasibility_cost_linf"] for item in measures)
+        diagnostics.update(dual_feasibility_cost_linf=cost_linf,
+                           relative_linf_dual_feasibility=max_violation / (1 + cost_linf))
+    rows, cols = torch.cat(rows_parts), torch.cat(cols_parts)
+    if not device_output:
+        rows, cols = rows.cpu().numpy(), cols.cpu().numpy()
+    return LowrankBidirScanResult(dual_feas, rows, cols, diagnostics, summary)

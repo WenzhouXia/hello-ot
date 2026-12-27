@@ -107,6 +107,7 @@ def scan_topk_lowrank_candidates(
     trace_args: Dict[str, Any],
     dot_scale: float = 1.0,
     compute_precision: str = "fp32",
+    scan_gpu_ids: tuple[int, ...] = (),
 ) -> Tuple[
     DualAssignmentState,
     Dict[str, Any],
@@ -130,6 +131,7 @@ def scan_topk_lowrank_candidates(
         dual_assignment_pipeline="gpu",
         return_completion_candidate=True,
         defer_state_build=True,
+        scan_gpu_ids=scan_gpu_ids,
         tracer=tracer,
         trace_args=trace_args,
         dot_scale=float(dot_scale),

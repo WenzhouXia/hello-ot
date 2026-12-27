@@ -10,7 +10,8 @@ import zipfile
 import pytest
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = next(p for p in Path(__file__).resolve().parents if p.name == "tests").parent
+RESOURCES = ROOT / "release/hello" if (ROOT / "release/hello").is_dir() else ROOT
 
 
 def installer():
@@ -18,7 +19,7 @@ def installer():
     CN: 装载安装器但不执行外部安装。
     EN: Load the installer without executing an external installation.
     """
-    spec = importlib.util.spec_from_file_location("hello_installer", ROOT / "scripts/install_backend.py")
+    spec = importlib.util.spec_from_file_location("hello_installer", RESOURCES / "scripts/install_backend.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -32,10 +33,10 @@ def test_distribution_versions_and_installer_are_aligned():
     module = installer()
     assert module.VERSION == module.project_version(ROOT / "pyproject.toml")
     for kind in ("native", "cpp"):
-        metadata = ROOT / "packaging" / kind / "pyproject.toml"
+        metadata = RESOURCES / "packaging" / kind / "pyproject.toml"
         assert module.project_version(metadata) == module.VERSION
         assert f'"hello-ot=={module.VERSION}"' in metadata.read_text()
-    result = subprocess.check_output([sys.executable, str(ROOT / "scripts/install_backend.py"), "--print-version"], text=True)
+    result = subprocess.check_output([sys.executable, str(RESOURCES / "scripts/install_backend.py"), "--print-version"], text=True)
     assert result.strip() == module.VERSION
 
 
